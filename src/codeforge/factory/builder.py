@@ -46,6 +46,7 @@ def _render_task_toml(spec: dict[str, Any], patch_sha256: str) -> str:
 
     return (
         'version = "1.0"\n'
+        f'artifacts = ["{workdir}"]\n'
         "\n"
         "[task]\n"
         f'name = "{task_cfg["name"]}"\n'
@@ -80,8 +81,6 @@ def _render_task_toml(spec: dict[str, Any], patch_sha256: str) -> str:
         f"cpus = {cpus}\n"
         f"memory_mb = {memory_mb}\n"
         f"storage_mb = {storage_mb}\n"
-        "\n"
-        f'artifacts = ["{workdir}"]\n'
     )
 
 
@@ -100,7 +99,7 @@ def _render_environment_dockerfile(spec: dict[str, Any]) -> str:
     return f"""FROM {base_image}
 
 RUN apt-get update \\
-    && apt-get install -y --no-install-recommends git ca-certificates \\
+    && apt-get install -y --no-install-recommends git ca-certificates less \\
     && rm -rf /var/lib/apt/lists/* \\
     && useradd -m -u 1000 -s /bin/bash {agent_user}
 
@@ -143,7 +142,7 @@ def _render_verifier_dockerfile(spec: dict[str, Any]) -> str:
     return f"""FROM {base_image}
 
 RUN apt-get update \\
-    && apt-get install -y --no-install-recommends git ca-certificates \\
+    && apt-get install -y --no-install-recommends git ca-certificates less \\
     && rm -rf /var/lib/apt/lists/* \\
     && useradd -m -u 1001 -s /bin/sh {verifier_user}
 
@@ -158,6 +157,7 @@ COPY verify_helpers.py /tests/verify_helpers.py
 COPY test.sh /tests/test.sh
 
 RUN mkdir -p /tmp/baseline-cache /tmp/feature-cache \\
+    && cd {verifier_repo} \\
     && PYTHONDONTWRITEBYTECODE=1 pytest \\
         -c {verifier_repo}/pyproject.toml \\
         --rootdir={verifier_repo} \\
@@ -171,11 +171,13 @@ RUN mkdir -p /tmp/baseline-cache /tmp/feature-cache \\
         --output /opt/expected-feature-tests.json \\
     && rm -f {verifier_repo}/{test_file_dest} \\
     && rm -rf /tmp/baseline-cache /tmp/feature-cache \\
-    && chown -R root:root {verifier_repo} /tests /opt/click-baseline-junit.xml /opt/expected-feature-tests.json \\
+    && chown -R root:root {verifier_repo} /tests \\
+        /opt/click-baseline-junit.xml /opt/expected-feature-tests.json \\
     && chmod -R a+rX,go-w {verifier_repo} \\
     && chmod 755 /tests \\
     && chmod 755 /tests/test.sh \\
-    && chmod 644 /tests/test_duration.py /tests/verify_helpers.py /opt/click-baseline-junit.xml /opt/expected-feature-tests.json
+    && chmod 644 /tests/test_duration.py /tests/verify_helpers.py \\
+        /opt/click-baseline-junit.xml /opt/expected-feature-tests.json
 
 WORKDIR {verifier_repo}
 """
@@ -499,13 +501,14 @@ echo "0" > "$REWARD_FILE"
 
 TMP_RUN="$(mktemp -d)"
 TMP_INDEX="$TMP_RUN/git-index"
-PYTEST_REPORT_DIR="$TMP_RUN/report"
-PYTEST_CACHE_DIR="$TMP_RUN/cache"
-PYTEST_BASETEMP="$TMP_RUN/basetemp"
-PYTEST_TMPDIR="$TMP_RUN/tmp"
+PYTEST_WORK="$(mktemp -d)"
+PYTEST_REPORT_DIR="$PYTEST_WORK/report"
+PYTEST_CACHE_DIR="$PYTEST_WORK/cache"
+PYTEST_BASETEMP="$PYTEST_WORK/basetemp"
+PYTEST_TMPDIR="$PYTEST_WORK/tmp"
 
 cleanup() {{
-    rm -rf "$TMP_RUN"
+    rm -rf "$TMP_RUN" "$PYTEST_WORK"
 }}
 trap cleanup EXIT
 
@@ -521,12 +524,16 @@ fi
 cp /tests/test_duration.py "{verifier_repo}/{test_file_dest}"
 chmod 644 "{verifier_repo}/{test_file_dest}"
 
-mkdir -p "$PYTEST_REPORT_DIR" "$PYTEST_CACHE_DIR" "$PYTEST_BASETEMP" "$PYTEST_TMPDIR"
-chown -R {verifier_user}:{verifier_user} "$PYTEST_REPORT_DIR" "$PYTEST_CACHE_DIR" "$PYTEST_BASETEMP" "$PYTEST_TMPDIR"
-chmod 755 "$TMP_RUN"
+mkdir -p "$PYTEST_REPORT_DIR" "$PYTEST_CACHE_DIR" "$PYTEST_TMPDIR"
+chown -R {verifier_user}:{verifier_user} "$PYTEST_WORK"
+chmod 700 "$PYTEST_WORK"
 
 set +e
-su -s /bin/sh {verifier_user} -c "PYTHONDONTWRITEBYTECODE=1 TMPDIR='$PYTEST_TMPDIR' pytest -c '{verifier_repo}/pyproject.toml' --rootdir='{verifier_repo}' -o 'cache_dir=$PYTEST_CACHE_DIR' --basetemp='$PYTEST_BASETEMP' --junitxml='$PYTEST_REPORT_DIR/junit.xml' '{verifier_repo}/tests'"
+su -s /bin/sh {verifier_user} -c "cd '{verifier_repo}' \\
+    && PYTHONDONTWRITEBYTECODE=1 TMPDIR='$PYTEST_TMPDIR' \\
+    pytest -c '{verifier_repo}/pyproject.toml' --rootdir='{verifier_repo}' \\
+    -o 'cache_dir=$PYTEST_CACHE_DIR' --basetemp='$PYTEST_BASETEMP' \\
+    --junitxml='$PYTEST_REPORT_DIR/junit.xml' '{verifier_repo}/tests'"
 PYTEST_EC=$?
 set -e
 

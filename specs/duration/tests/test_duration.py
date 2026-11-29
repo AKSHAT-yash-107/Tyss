@@ -1,9 +1,8 @@
 from datetime import timedelta
 
-import pytest
-
 import click
 import click.types
+import pytest
 from click.testing import CliRunner
 
 

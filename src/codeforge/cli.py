@@ -1,6 +1,7 @@
 """CLI entrypoint for CodeForge."""
 
 from pathlib import Path
+from typing import Annotated
 
 import typer
 from rich.console import Console
@@ -33,7 +34,10 @@ def info() -> None:
 @app.command("build-task")
 def build_task_cmd(
     task: str = typer.Argument(..., help="Task name under specs/<task>."),
-    root: Path = typer.Option(Path("."), "--root", help="Project root directory."),
+    root: Annotated[
+        Path,
+        typer.Option("--root", help="Project root directory."),
+    ] = Path("."),
 ) -> None:
     """Build a Harbor task bundle under tasks/<task> from specs/<task>."""
     result = build_task(root / "specs" / task, root / "tasks" / task)

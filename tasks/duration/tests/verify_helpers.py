@@ -1,0 +1,294 @@
+"""Verification helpers baked into the separate verifier image."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+EXCLUDED_DIR_NAMES = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "build",
+        "dist",
+    }
+)
+EXCLUDED_DIR_SUFFIXES = (".egg-info",)
+EXCLUDED_FILE_SUFFIXES = (".pyc", ".pyo", ".pyd")
+
+
+def _parse_junit_cases(
+    xml_path: Path,
+) -> tuple[list[tuple[str, str]], set[tuple[str, str]], set[tuple[str, str]], int]:
+    tree = ET.parse(xml_path)
+    root = tree.getroot()
+    cases: list[tuple[str, str]] = []
+    failed: set[tuple[str, str]] = set()
+    skipped: set[tuple[str, str]] = set()
+    for tc in root.iter("testcase"):
+        key = (tc.attrib.get("classname", ""), tc.attrib.get("name", ""))
+        cases.append(key)
+        if tc.find("failure") is not None or tc.find("error") is not None:
+            failed.add(key)
+        elif tc.find("skipped") is not None:
+            skipped.add(key)
+    return cases, failed, skipped, len(cases)
+
+
+def _extract_src_diff(
+    workspace_dir: Path,
+    clean_repo_dir: Path,
+    base_commit: str,
+    temp_index: Path,
+) -> bytes:
+    if not workspace_dir.exists() or os.path.islink(workspace_dir):
+        raise ValueError("Missing or symlinked workspace directory")
+    src_dir = workspace_dir / "src"
+    if os.path.islink(src_dir) or not src_dir.is_dir():
+        raise ValueError("Missing or symlinked workspace/src directory")
+
+    regular_relpaths: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            candidate = current / dname
+            st = os.lstat(candidate)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Symlink rejected under src/: {candidate}")
+            if dname in EXCLUDED_DIR_NAMES or dname.endswith(EXCLUDED_DIR_SUFFIXES):
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            candidate = current / fname
+            st = os.lstat(candidate)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Symlink rejected under src/: {candidate}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Non-regular file rejected under src/: {candidate}")
+            if fname.endswith(EXCLUDED_FILE_SUFFIXES):
+                continue
+            rel = candidate.relative_to(workspace_dir).as_posix()
+            regular_relpaths.append(rel)
+
+    git_dir = clean_repo_dir / ".git"
+    clean_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "GIT_DIR": str(git_dir),
+        "GIT_WORK_TREE": str(workspace_dir),
+        "GIT_INDEX_FILE": str(temp_index),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+    common_flags = [
+        "git",
+        "-c",
+        "core.excludesfile=/dev/null",
+        "-c",
+        "core.attributesfile=/dev/null",
+        "-c",
+        "safe.directory=*",
+    ]
+
+    subprocess.run(
+        [*common_flags, "read-tree", base_commit],
+        cwd="/tmp",
+        env=clean_env,
+        check=True,
+    )
+    subprocess.run(
+        [*common_flags, "add", "-u", "--", "src/"],
+        cwd="/tmp",
+        env=clean_env,
+        check=True,
+    )
+    if regular_relpaths:
+        payload = "\0".join(regular_relpaths).encode("utf-8") + b"\0"
+        subprocess.run(
+            [*common_flags, "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            cwd="/tmp",
+            env=clean_env,
+            input=payload,
+            check=True,
+        )
+
+    ls_out = subprocess.run(
+        [*common_flags, "ls-files", "-s", "--", "src/"],
+        cwd="/tmp",
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    for line in ls_out.splitlines():
+        if line.startswith("120000 "):
+            raise ValueError(f"Symlink staged in index: {line}")
+
+    diff_res = subprocess.run(
+        [*common_flags, "diff", "--cached", "--binary", base_commit, "--", "src/"],
+        cwd="/tmp",
+        env=clean_env,
+        capture_output=True,
+        check=True,
+    )
+    return diff_res.stdout
+
+
+def cmd_apply_src(args: argparse.Namespace) -> int:
+    patch_bytes = _extract_src_diff(
+        workspace_dir=Path(args.workspace),
+        clean_repo_dir=Path(args.clean_repo),
+        base_commit=args.base_commit,
+        temp_index=Path(args.temp_index),
+    )
+    if patch_bytes:
+        subprocess.run(
+            ["git", "-C", args.clean_repo, "apply", "--binary", "--whitespace=nowarn", "-"],
+            input=patch_bytes,
+            check=True,
+        )
+    return 0
+
+
+def cmd_record_expected(args: argparse.Namespace) -> int:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            f"{args.repo}/pyproject.toml",
+            f"--rootdir={args.repo}",
+            "--collect-only",
+            "-q",
+            "-o",
+            "cache_dir=/tmp/feature-cache",
+            args.feature_test,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    nodeids: list[str] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if "::" in line and not line.startswith("<"):
+            nodeids.append(line)
+    if not nodeids:
+        raise RuntimeError("No feature tests collected")
+
+    expected_cases: list[list[str]] = []
+    for nodeid in nodeids:
+        file_part, *rest = nodeid.split("::")
+        module_name = file_part.removesuffix(".py").replace("/", ".")
+        if len(rest) == 1:
+            classname, testname = module_name, rest[0]
+        else:
+            classname = ".".join([module_name, *rest[:-1]])
+            testname = rest[-1]
+        expected_cases.append([classname, testname])
+
+    Path(args.output).write_text(json.dumps(expected_cases, indent=2), encoding="utf-8")
+    return 0
+
+
+def cmd_verify_report(args: argparse.Namespace) -> int:
+    if args.pytest_exit_code != 0:
+        print(f"pytest failed with exit code {args.pytest_exit_code}", file=sys.stderr)
+        return 1
+
+    baseline_cases, baseline_failed, baseline_skipped, baseline_total = _parse_junit_cases(
+        Path(args.baseline_junit)
+    )
+    if baseline_failed:
+        print("Baseline junit fixture has failures", file=sys.stderr)
+        return 1
+
+    expected_feature = {
+        (item[0], item[1])
+        for item in json.loads(Path(args.expected_feature).read_text(encoding="utf-8"))
+    }
+    actual_cases, actual_failed, actual_skipped, actual_total = _parse_junit_cases(
+        Path(args.actual_junit)
+    )
+    if actual_failed:
+        print(f"Failing tests found: {sorted(actual_failed)[:5]}", file=sys.stderr)
+        return 1
+
+    actual_set = set(actual_cases)
+    missing_feature = expected_feature - actual_set
+    if missing_feature:
+        print(f"Missing feature tests: {sorted(missing_feature)[:5]}", file=sys.stderr)
+        return 1
+
+    skipped_feature = expected_feature & actual_skipped
+    if skipped_feature:
+        print(f"Feature tests unexpectedly skipped: {sorted(skipped_feature)[:5]}", file=sys.stderr)
+        return 1
+
+    baseline_set = set(baseline_cases)
+    missing_baseline = baseline_set - actual_set
+    if missing_baseline:
+        print(f"Missing baseline tests: {sorted(missing_baseline)[:5]}", file=sys.stderr)
+        return 1
+
+    extra_skips = actual_skipped - baseline_skipped
+    if extra_skips:
+        print(f"Unexpectedly skipped baseline tests: {sorted(extra_skips)[:5]}", file=sys.stderr)
+        return 1
+
+    expected_min_total = baseline_total + len(expected_feature)
+    if actual_total < expected_min_total:
+        print(
+            f"Incomplete test execution: {actual_total} < {expected_min_total}",
+            file=sys.stderr,
+        )
+        return 1
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_apply = sub.add_parser("apply-src")
+    p_apply.add_argument("--workspace", required=True)
+    p_apply.add_argument("--clean-repo", required=True)
+    p_apply.add_argument("--base-commit", required=True)
+    p_apply.add_argument("--temp-index", required=True)
+
+    p_rec = sub.add_parser("record-expected")
+    p_rec.add_argument("--repo", required=True)
+    p_rec.add_argument("--feature-test", required=True)
+    p_rec.add_argument("--output", required=True)
+
+    p_ver = sub.add_parser("verify-report")
+    p_ver.add_argument("--pytest-exit-code", type=int, required=True)
+    p_ver.add_argument("--baseline-junit", required=True)
+    p_ver.add_argument("--expected-feature", required=True)
+    p_ver.add_argument("--actual-junit", required=True)
+
+    args = parser.parse_args()
+    if args.command == "apply-src":
+        return cmd_apply_src(args)
+    if args.command == "record-expected":
+        return cmd_record_expected(args)
+    if args.command == "verify-report":
+        return cmd_verify_report(args)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -8,8 +8,7 @@ from pathlib import Path
 import pytest
 
 from codeforge.factory import build_task
-from codeforge.patching import PatchSecurityError
-from codeforge.patching import validate_patch
+from codeforge.patching import PatchSecurityError, validate_patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -56,10 +55,7 @@ def test_reference_patch_enforces_two_file_allowlist(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (spec_copy / "solution.patch").write_text(
-        "--- a/src/click/extra.py\n"
-        "+++ b/src/click/extra.py\n"
-        "@@ -0,0 +1 @@\n"
-        "+x = 1\n",
+        "--- a/src/click/extra.py\n+++ b/src/click/extra.py\n@@ -0,0 +1 @@\n+x = 1\n",
         encoding="utf-8",
     )
 

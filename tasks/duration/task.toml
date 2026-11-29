@@ -1,0 +1,36 @@
+version = "1.0"
+artifacts = ["/workspace"]
+
+[task]
+name = "codeforge/duration"
+version = "0.1.0"
+description = "Implement click.Duration ParamType for pallets/click 8.5.1"
+keywords = ["python", "click", "cli", "duration", "param-type"]
+
+[metadata]
+repo = "pallets/click"
+click_version = "8.5.1"
+base_commit = "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1"
+feature = "duration"
+reference_patch_sha256 = "08ceb2c63da536e8edfe4c172ab48198dc3376ca6e1bb02f15472bf3be1730a4"
+
+[agent]
+timeout_sec = 600.0
+user = "agent"
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+workdir = "/workspace"
+
+[verifier]
+timeout_sec = 600.0
+environment_mode = "separate"
+
+[verifier.environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
