@@ -45,7 +45,7 @@ def test_settings_ignores_blank_env_values(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("GEMINI_MODEL", "")
     settings = Settings(_env_file=None)
     assert settings.gemini_api_key is None
-    assert settings.gemini_model == "gemini-3.8-flash"
+    assert settings.gemini_model == "gemini-3.5-flash-lite"
 
 
 def test_gemini_client_implements_ai_provider_protocol() -> None:
@@ -79,13 +79,17 @@ async def test_gemini_client_structured_output_and_usage_tracking() -> None:
             models=SimpleNamespace(generate_content=AsyncMock(return_value=fake_response))
         )
     )
-    settings = Settings(_env_file=None, GEMINI_API_KEY="dummy", GEMINI_MODEL="gemini-3.8-flash")
+    settings = Settings(
+        _env_file=None,
+        GEMINI_API_KEY="dummy",
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+    )
     client = GeminiClient(settings=settings, client=fake_sdk_client)
 
     res = await client.generate_structured("Analyze bug", _SampleBugReport)
 
     assert res.parsed == _SampleBugReport(summary="Null check missing", severity="high")
-    assert res.model == "gemini-3.8-flash"
+    assert res.model == "gemini-3.5-flash-lite"
     assert res.usage.prompt_tokens == 12
     assert res.usage.completion_tokens == 8
     assert res.usage.total_tokens == 20
@@ -203,7 +207,7 @@ def test_cli_info_subcommand(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
 
     assert result.exit_code == 0
     assert "CodeForge" in result.stdout
-    assert "Gemini Model: gemini-3.8-flash" in result.stdout
+    assert "Gemini Model: gemini-3.5-flash-lite" in result.stdout
 
 
 def test_fastapi_health_endpoint(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

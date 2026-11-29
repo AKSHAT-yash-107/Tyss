@@ -1,9 +1,11 @@
-"""Verification helpers baked into the separate verifier image."""
+"""Spec-agnostic verification helpers baked into the separate verifier image."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import math
 import os
 import stat
 import subprocess
@@ -161,7 +163,44 @@ def cmd_apply_src(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ast_expected_func_counts(feature_test: Path) -> dict[str, int]:
+    tree = ast.parse(feature_test.read_text(encoding="utf-8"), filename=str(feature_test))
+    counts: dict[str, int] = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test_"):
+            continue
+        multipliers: list[int] = []
+        for dec in node.decorator_list:
+            if not isinstance(dec, ast.Call):
+                continue
+            func = dec.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr == "parametrize"
+                and isinstance(func.value, ast.Attribute)
+                and func.value.attr == "mark"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id == "pytest"
+            ):
+                continue
+            argvalues = dec.args[1] if len(dec.args) >= 2 else None
+            if argvalues is None:
+                for kw in dec.keywords:
+                    if kw.arg == "argvalues":
+                        argvalues = kw.value
+                        break
+            if not isinstance(argvalues, (ast.List, ast.Tuple)):
+                raise RuntimeError(f"{node.name}: non-literal parametrize values")
+            multipliers.append(len(argvalues.elts))
+        counts[node.name] = math.prod(multipliers) if multipliers else 1
+    return counts
+
+
 def cmd_record_expected(args: argparse.Namespace) -> int:
+    feature_path = Path(args.feature_test)
+    ast_counts = _ast_expected_func_counts(feature_path)
     proc = subprocess.run(
         [
             sys.executable,
@@ -174,7 +213,7 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
             "-q",
             "-o",
             "cache_dir=/tmp/feature-cache",
-            args.feature_test,
+            str(feature_path),
         ],
         capture_output=True,
         text=True,
@@ -188,8 +227,9 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
     if not nodeids:
         raise RuntimeError("No feature tests collected")
 
+    collected_counts: dict[str, int] = {}
     expected_cases: list[list[str]] = []
-    for nodeid in nodeids:
+    for nodeid in sorted(nodeids):
         file_part, *rest = nodeid.split("::")
         module_name = file_part.removesuffix(".py").replace("/", ".")
         if len(rest) == 1:
@@ -197,7 +237,14 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
         else:
             classname = ".".join([module_name, *rest[:-1]])
             testname = rest[-1]
+        base_func = rest[-1].split("[", 1)[0]
+        collected_counts[base_func] = collected_counts.get(base_func, 0) + 1
         expected_cases.append([classname, testname])
+
+    if collected_counts != ast_counts:
+        raise RuntimeError(
+            f"AST and pytest collection disagree: ast={ast_counts} collected={collected_counts}"
+        )
 
     Path(args.output).write_text(json.dumps(expected_cases, indent=2), encoding="utf-8")
     return 0

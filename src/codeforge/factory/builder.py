@@ -1,24 +1,26 @@
-"""Build reproducible Harbor 0.25.0 feature tasks from specs/<task>/ directories."""
+"""Build reproducible Harbor 0.25.0 feature tasks from arbitrary specs/<task>/ directories."""
 
 from __future__ import annotations
 
 import shutil
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from codeforge.patching import compute_patch_sha256, validate_patch
+from codeforge.factory.spec_validator import (
+    render_instruction_md,
+    validate_task_spec,
+)
+from codeforge.schemas import TaskSpec, ValidationResult
 
 
 @dataclass(frozen=True)
 class TaskBuildResult:
     """Summary of files generated for a Harbor task bundle."""
 
-    task_name: str
+    spec: TaskSpec
+    validation: ValidationResult
     spec_dir: Path
     output_dir: Path
-    reference_patch_sha256: str
     generated_files: tuple[Path, ...]
 
 
@@ -31,87 +33,75 @@ def _write_lf_utf8(path: Path, content: str) -> Path:
     return path
 
 
-def _render_task_toml(spec: dict[str, Any], patch_sha256: str) -> str:
-    task_cfg = spec["task"]
-    meta_cfg = spec["metadata"]
-    container_cfg = spec["container"]
-
-    keywords = ", ".join(f'"{k}"' for k in task_cfg.get("keywords", []))
-    workdir = container_cfg["workdir"]
-    agent_user = container_cfg["agent_user"]
-    timeout_sec = float(container_cfg["timeout_sec"])
-    cpus = int(container_cfg["cpus"])
-    memory_mb = int(container_cfg["memory_mb"])
-    storage_mb = int(container_cfg["storage_mb"])
+def _render_task_toml(spec: TaskSpec, patch_sha256: str) -> str:
+    container = spec.container
+    keywords = ", ".join(f'"{k}"' for k in spec.keywords)
 
     return (
         'version = "1.0"\n'
-        f'artifacts = ["{workdir}"]\n'
+        f'artifacts = ["{container.workdir}"]\n'
         "\n"
         "[task]\n"
-        f'name = "{task_cfg["name"]}"\n'
-        f'version = "{task_cfg["version"]}"\n'
-        f'description = "{task_cfg["description"]}"\n'
+        f'name = "{spec.task_name}"\n'
+        f'version = "{spec.version}"\n'
+        f'description = "{spec.description}"\n'
         f"keywords = [{keywords}]\n"
         "\n"
         "[metadata]\n"
-        f'repo = "{meta_cfg["repo"]}"\n'
-        f'click_version = "{meta_cfg["click_version"]}"\n'
-        f'base_commit = "{meta_cfg["base_commit"]}"\n'
-        f'feature = "{meta_cfg["feature"]}"\n'
+        f'repo = "{spec.repo}"\n'
+        f'base_version = "{spec.base_version}"\n'
+        f'base_commit = "{spec.base_commit}"\n'
+        f'feature = "{spec.feature}"\n'
         f'reference_patch_sha256 = "{patch_sha256}"\n'
         "\n"
         "[agent]\n"
-        f"timeout_sec = {timeout_sec:.1f}\n"
-        f'user = "{agent_user}"\n'
+        f"timeout_sec = {container.timeout_sec:.1f}\n"
+        f'user = "{container.agent_user}"\n'
         "\n"
         "[environment]\n"
-        f"build_timeout_sec = {timeout_sec:.1f}\n"
-        f"cpus = {cpus}\n"
-        f"memory_mb = {memory_mb}\n"
-        f"storage_mb = {storage_mb}\n"
-        f'workdir = "{workdir}"\n'
+        f"build_timeout_sec = {container.timeout_sec:.1f}\n"
+        f"cpus = {container.cpus}\n"
+        f"memory_mb = {container.memory_mb}\n"
+        f"storage_mb = {container.storage_mb}\n"
+        f'workdir = "{container.workdir}"\n'
         "\n"
         "[verifier]\n"
-        f"timeout_sec = {timeout_sec:.1f}\n"
+        f"timeout_sec = {container.timeout_sec:.1f}\n"
         'environment_mode = "separate"\n'
         "\n"
         "[verifier.environment]\n"
-        f"build_timeout_sec = {timeout_sec:.1f}\n"
-        f"cpus = {cpus}\n"
-        f"memory_mb = {memory_mb}\n"
-        f"storage_mb = {storage_mb}\n"
+        f"build_timeout_sec = {container.timeout_sec:.1f}\n"
+        f"cpus = {container.cpus}\n"
+        f"memory_mb = {container.memory_mb}\n"
+        f"storage_mb = {container.storage_mb}\n"
     )
 
 
-def _render_environment_dockerfile(spec: dict[str, Any]) -> str:
-    meta = spec["metadata"]
-    container = spec["container"]
-    base_image = container["base_image"]
-    flit_core_version = container["flit_core_version"]
-    pytest_version = container["pytest_version"]
-    agent_user = container["agent_user"]
-    workdir = container["workdir"]
-    repo_url = meta["repo_url"]
-    base_commit = meta["base_commit"]
-    click_tag = meta["click_version"]
+def _format_apt_packages(spec: TaskSpec) -> str:
+    pkgs = ["git", "ca-certificates", *spec.container.apt_packages]
+    return " ".join(dict.fromkeys(pkgs))
 
-    return f"""FROM {base_image}
+
+def _render_environment_dockerfile(spec: TaskSpec) -> str:
+    c = spec.container
+    apt_pkgs = _format_apt_packages(spec)
+
+    return f"""FROM {c.base_image}
 
 RUN apt-get update \\
-    && apt-get install -y --no-install-recommends git ca-certificates less \\
+    && apt-get install -y --no-install-recommends {apt_pkgs} \\
     && rm -rf /var/lib/apt/lists/* \\
-    && useradd -m -u 1000 -s /bin/bash {agent_user}
+    && useradd -m -u 1000 -s /bin/bash {c.agent_user}
 
-RUN pip install --no-cache-dir flit-core=={flit_core_version} pytest=={pytest_version}
+RUN pip install --no-cache-dir flit-core=={c.flit_core_version} pytest=={c.pytest_version}
 
-RUN git clone --depth 1 --branch {click_tag} {repo_url} {workdir} \\
-    && git -C {workdir} rev-parse HEAD | grep -qx "{base_commit}" \\
-    && pip install --no-cache-dir --no-deps --no-build-isolation -e {workdir} \\
-    && chown -R {agent_user}:{agent_user} {workdir}
+RUN git clone --depth 1 --branch {spec.base_version} {spec.repo_url} {c.workdir} \\
+    && git -C {c.workdir} rev-parse HEAD | grep -qx "{spec.base_commit}" \\
+    && pip install --no-cache-dir --no-deps --no-build-isolation -e {c.workdir} \\
+    && chown -R {c.agent_user}:{c.agent_user} {c.workdir}
 
-USER {agent_user}
-WORKDIR {workdir}
+USER {c.agent_user}
+WORKDIR {c.workdir}
 """
 
 
@@ -126,70 +116,65 @@ __CODEFORGE_REFERENCE_PATCH__
 """
 
 
-def _render_verifier_dockerfile(spec: dict[str, Any]) -> str:
-    meta = spec["metadata"]
-    container = spec["container"]
-    base_image = container["base_image"]
-    flit_core_version = container["flit_core_version"]
-    pytest_version = container["pytest_version"]
-    verifier_user = container["verifier_runner_user"]
-    verifier_repo = container["verifier_repo_dir"]
-    repo_url = meta["repo_url"]
-    base_commit = meta["base_commit"]
-    click_tag = meta["click_version"]
-    test_file_dest = meta["test_file_dest"]
+def _render_verifier_dockerfile(spec: TaskSpec, feature_test_filename: str) -> str:
+    c = spec.container
+    apt_pkgs = _format_apt_packages(spec)
+    test_suite = f"{c.verifier_repo_dir}/{spec.test_suite_path}"
+    dest_file = f"{c.verifier_repo_dir}/{spec.feature_test_dest}"
 
-    return f"""FROM {base_image}
+    return f"""FROM {c.base_image}
 
 RUN apt-get update \\
-    && apt-get install -y --no-install-recommends git ca-certificates less \\
+    && apt-get install -y --no-install-recommends {apt_pkgs} \\
     && rm -rf /var/lib/apt/lists/* \\
-    && useradd -m -u 1001 -s /bin/sh {verifier_user}
+    && useradd -m -u 1001 -s /bin/sh {c.verifier_runner_user}
 
-RUN pip install --no-cache-dir flit-core=={flit_core_version} pytest=={pytest_version}
+RUN pip install --no-cache-dir flit-core=={c.flit_core_version} pytest=={c.pytest_version}
 
-RUN git clone --depth 1 --branch {click_tag} {repo_url} {verifier_repo} \\
-    && git -C {verifier_repo} rev-parse HEAD | grep -qx "{base_commit}" \\
-    && pip install --no-cache-dir --no-deps --no-build-isolation -e {verifier_repo}
+RUN git clone --depth 1 --branch {spec.base_version} {spec.repo_url} {c.verifier_repo_dir} \\
+    && git -C {c.verifier_repo_dir} rev-parse HEAD | grep -qx "{spec.base_commit}" \\
+    && pip install --no-cache-dir --no-deps --no-build-isolation -e {c.verifier_repo_dir}
 
-COPY test_duration.py /tests/test_duration.py
+COPY {feature_test_filename} /tests/feature_test.py
 COPY verify_helpers.py /tests/verify_helpers.py
 COPY test.sh /tests/test.sh
 
 RUN mkdir -p /tmp/baseline-cache /tmp/feature-cache \\
-    && cd {verifier_repo} \\
+    && cd {c.verifier_repo_dir} \\
     && PYTHONDONTWRITEBYTECODE=1 pytest \\
-        -c {verifier_repo}/pyproject.toml \\
-        --rootdir={verifier_repo} \\
-        --junitxml=/opt/click-baseline-junit.xml \\
+        -c {c.verifier_repo_dir}/pyproject.toml \\
+        --rootdir={c.verifier_repo_dir} \\
+        --junitxml=/opt/baseline-junit.xml \\
         -o cache_dir=/tmp/baseline-cache \\
-        -q {verifier_repo}/tests \\
-    && cp /tests/test_duration.py {verifier_repo}/{test_file_dest} \\
+        -q {test_suite} \\
+    && cp /tests/feature_test.py {dest_file} \\
     && PYTHONDONTWRITEBYTECODE=1 python /tests/verify_helpers.py record-expected \\
-        --repo {verifier_repo} \\
-        --feature-test {verifier_repo}/{test_file_dest} \\
+        --repo {c.verifier_repo_dir} \\
+        --feature-test {dest_file} \\
         --output /opt/expected-feature-tests.json \\
-    && rm -f {verifier_repo}/{test_file_dest} \\
+    && rm -f {dest_file} \\
     && rm -rf /tmp/baseline-cache /tmp/feature-cache \\
-    && chown -R root:root {verifier_repo} /tests \\
-        /opt/click-baseline-junit.xml /opt/expected-feature-tests.json \\
-    && chmod -R a+rX,go-w {verifier_repo} \\
+    && chown -R root:root {c.verifier_repo_dir} /tests \\
+        /opt/baseline-junit.xml /opt/expected-feature-tests.json \\
+    && chmod -R a+rX,go-w {c.verifier_repo_dir} \\
     && chmod 755 /tests \\
     && chmod 755 /tests/test.sh \\
-    && chmod 644 /tests/test_duration.py /tests/verify_helpers.py \\
-        /opt/click-baseline-junit.xml /opt/expected-feature-tests.json
+    && chmod 644 /tests/feature_test.py /tests/verify_helpers.py \\
+        /opt/baseline-junit.xml /opt/expected-feature-tests.json
 
-WORKDIR {verifier_repo}
+WORKDIR {c.verifier_repo_dir}
 """
 
 
 def _render_verify_helpers_py() -> str:
-    return '''"""Verification helpers baked into the separate verifier image."""
+    return '''"""Spec-agnostic verification helpers baked into the separate verifier image."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import math
 import os
 import stat
 import subprocess
@@ -347,7 +332,44 @@ def cmd_apply_src(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ast_expected_func_counts(feature_test: Path) -> dict[str, int]:
+    tree = ast.parse(feature_test.read_text(encoding="utf-8"), filename=str(feature_test))
+    counts: dict[str, int] = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test_"):
+            continue
+        multipliers: list[int] = []
+        for dec in node.decorator_list:
+            if not isinstance(dec, ast.Call):
+                continue
+            func = dec.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr == "parametrize"
+                and isinstance(func.value, ast.Attribute)
+                and func.value.attr == "mark"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id == "pytest"
+            ):
+                continue
+            argvalues = dec.args[1] if len(dec.args) >= 2 else None
+            if argvalues is None:
+                for kw in dec.keywords:
+                    if kw.arg == "argvalues":
+                        argvalues = kw.value
+                        break
+            if not isinstance(argvalues, (ast.List, ast.Tuple)):
+                raise RuntimeError(f"{node.name}: non-literal parametrize values")
+            multipliers.append(len(argvalues.elts))
+        counts[node.name] = math.prod(multipliers) if multipliers else 1
+    return counts
+
+
 def cmd_record_expected(args: argparse.Namespace) -> int:
+    feature_path = Path(args.feature_test)
+    ast_counts = _ast_expected_func_counts(feature_path)
     proc = subprocess.run(
         [
             sys.executable,
@@ -360,7 +382,7 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
             "-q",
             "-o",
             "cache_dir=/tmp/feature-cache",
-            args.feature_test,
+            str(feature_path),
         ],
         capture_output=True,
         text=True,
@@ -374,8 +396,9 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
     if not nodeids:
         raise RuntimeError("No feature tests collected")
 
+    collected_counts: dict[str, int] = {}
     expected_cases: list[list[str]] = []
-    for nodeid in nodeids:
+    for nodeid in sorted(nodeids):
         file_part, *rest = nodeid.split("::")
         module_name = file_part.removesuffix(".py").replace("/", ".")
         if len(rest) == 1:
@@ -383,7 +406,14 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
         else:
             classname = ".".join([module_name, *rest[:-1]])
             testname = rest[-1]
+        base_func = rest[-1].split("[", 1)[0]
+        collected_counts[base_func] = collected_counts.get(base_func, 0) + 1
         expected_cases.append([classname, testname])
+
+    if collected_counts != ast_counts:
+        raise RuntimeError(
+            f"AST and pytest collection disagree: ast={ast_counts} collected={collected_counts}"
+        )
 
     Path(args.output).write_text(json.dumps(expected_cases, indent=2), encoding="utf-8")
     return 0
@@ -481,14 +511,10 @@ if __name__ == "__main__":
 '''
 
 
-def _render_test_sh(spec: dict[str, Any]) -> str:
-    meta = spec["metadata"]
-    container = spec["container"]
-    workdir = container["workdir"]
-    verifier_repo = container["verifier_repo_dir"]
-    verifier_user = container["verifier_runner_user"]
-    base_commit = meta["base_commit"]
-    test_file_dest = meta["test_file_dest"]
+def _render_test_sh(spec: TaskSpec) -> str:
+    c = spec.container
+    test_suite = f"{c.verifier_repo_dir}/{spec.test_suite_path}"
+    dest_file = f"{c.verifier_repo_dir}/{spec.feature_test_dest}"
 
     return f"""#!/usr/bin/env bash
 set -uo pipefail
@@ -513,33 +539,33 @@ cleanup() {{
 trap cleanup EXIT
 
 if ! python /tests/verify_helpers.py apply-src \\
-    --workspace "{workdir}" \\
-    --clean-repo "{verifier_repo}" \\
-    --base-commit "{base_commit}" \\
+    --workspace "{c.workdir}" \\
+    --clean-repo "{c.verifier_repo_dir}" \\
+    --base-commit "{spec.base_commit}" \\
     --temp-index "$TMP_INDEX"; then
     echo "0" > "$REWARD_FILE"
     exit 0
 fi
 
-cp /tests/test_duration.py "{verifier_repo}/{test_file_dest}"
-chmod 644 "{verifier_repo}/{test_file_dest}"
+cp /tests/feature_test.py "{dest_file}"
+chmod 644 "{dest_file}"
 
 mkdir -p "$PYTEST_REPORT_DIR" "$PYTEST_CACHE_DIR" "$PYTEST_TMPDIR"
-chown -R {verifier_user}:{verifier_user} "$PYTEST_WORK"
+chown -R {c.verifier_runner_user}:{c.verifier_runner_user} "$PYTEST_WORK"
 chmod 700 "$PYTEST_WORK"
 
 set +e
-su -s /bin/sh {verifier_user} -c "cd '{verifier_repo}' \\
+su -s /bin/sh {c.verifier_runner_user} -c "cd '{c.verifier_repo_dir}' \\
     && PYTHONDONTWRITEBYTECODE=1 TMPDIR='$PYTEST_TMPDIR' \\
-    pytest -c '{verifier_repo}/pyproject.toml' --rootdir='{verifier_repo}' \\
+    pytest -c '{c.verifier_repo_dir}/pyproject.toml' --rootdir='{c.verifier_repo_dir}' \\
     -o 'cache_dir=$PYTEST_CACHE_DIR' --basetemp='$PYTEST_BASETEMP' \\
-    --junitxml='$PYTEST_REPORT_DIR/junit.xml' '{verifier_repo}/tests'"
+    --junitxml='$PYTEST_REPORT_DIR/junit.xml' '{test_suite}'"
 PYTEST_EC=$?
 set -e
 
 if python /tests/verify_helpers.py verify-report \\
     --pytest-exit-code "$PYTEST_EC" \\
-    --baseline-junit /opt/click-baseline-junit.xml \\
+    --baseline-junit /opt/baseline-junit.xml \\
     --expected-feature /opt/expected-feature-tests.json \\
     --actual-junit "$PYTEST_REPORT_DIR/junit.xml"; then
     echo "1" > "$REWARD_FILE"
@@ -550,87 +576,46 @@ fi
 
 
 def build_task(spec_dir: Path, output_dir: Path) -> TaskBuildResult:
-    """Validate specs/<task>/ and generate Harbor 0.25.0 bundle under tasks/<task>/."""
-    spec_path = spec_dir / "spec.toml"
-    instruction_path = spec_dir / "instruction.md"
-    patch_path = spec_dir / "solution.patch"
+    """Validate specs/<task>/ and deterministically build a Harbor 0.25.0 task bundle."""
+    spec, validation = validate_task_spec(spec_dir)
+    if not validation.valid or validation.reference_patch_sha256 is None:
+        raise ValueError(f"Spec validation failed for {spec_dir}: {validation.errors}")
 
-    spec = tomllib.loads(spec_path.read_text(encoding="utf-8"))
-    allowed_ref = tuple(spec["metadata"]["allowed_reference_files"])
-
-    patch_text = patch_path.read_text(encoding="utf-8")
-    validation = validate_patch(patch_text, allowed_files=allowed_ref, allow_empty=False)
-    patch_sha256 = compute_patch_sha256(patch_text)
-    if not validation.touched_files:
-        raise ValueError("Reference patch touched zero files")
-
-    test_files = sorted((spec_dir / "tests").glob("test_*.py"))
-    if len(test_files) != 1:
-        raise ValueError(f"Expected exactly 1 feature test file in {spec_dir / 'tests'}")
-    feature_test_text = test_files[0].read_text(encoding="utf-8")
+    ref_patch_text = (spec_dir / spec.reference_patch_path).read_text(encoding="utf-8")
+    feature_test_src = spec_dir / spec.feature_test_path
+    feature_test_text = feature_test_src.read_text(encoding="utf-8")
+    feature_test_filename = feature_test_src.name
 
     if output_dir.exists():
         shutil.rmtree(output_dir)
 
-    generated: list[Path] = []
-    generated.append(
+    generated: list[Path] = [
+        _write_lf_utf8(output_dir / "instruction.md", render_instruction_md(spec)),
         _write_lf_utf8(
-            output_dir / "instruction.md",
-            instruction_path.read_text(encoding="utf-8"),
-        )
-    )
-    generated.append(
-        _write_lf_utf8(output_dir / "task.toml", _render_task_toml(spec, patch_sha256))
-    )
-    generated.append(
+            output_dir / "task.toml",
+            _render_task_toml(spec, validation.reference_patch_sha256),
+        ),
         _write_lf_utf8(
             output_dir / "environment" / "Dockerfile",
             _render_environment_dockerfile(spec),
-        )
-    )
-    generated.append(
+        ),
         _write_lf_utf8(
             output_dir / "solution" / "solve.sh",
-            _render_solve_sh(spec["container"]["workdir"], patch_text),
-        )
-    )
-    generated.append(
+            _render_solve_sh(spec.container.workdir, ref_patch_text),
+        ),
         _write_lf_utf8(
             output_dir / "tests" / "Dockerfile",
-            _render_verifier_dockerfile(spec),
-        )
-    )
-    generated.append(
-        _write_lf_utf8(
-            output_dir / "tests" / "test.sh",
-            _render_test_sh(spec),
-        )
-    )
-    generated.append(
-        _write_lf_utf8(
-            output_dir / "tests" / "verify_helpers.py",
-            _render_verify_helpers_py(),
-        )
-    )
-    generated.append(
-        _write_lf_utf8(
-            output_dir / "tests" / "test_duration.py",
-            feature_test_text,
-        )
-    )
+            _render_verifier_dockerfile(spec, feature_test_filename),
+        ),
+        _write_lf_utf8(output_dir / "tests" / "test.sh", _render_test_sh(spec)),
+        _write_lf_utf8(output_dir / "tests" / "verify_helpers.py", _render_verify_helpers_py()),
+        _write_lf_utf8(output_dir / "tests" / feature_test_filename, feature_test_text),
+    ]
 
     return TaskBuildResult(
-        task_name=spec["task"]["name"],
+        spec=spec,
+        validation=validation,
         spec_dir=spec_dir,
         output_dir=output_dir,
-        reference_patch_sha256=patch_sha256,
         generated_files=tuple(generated),
-    )
-
-
-def build_duration_task(project_root: Path) -> TaskBuildResult:
-    """Build the Harbor duration task from specs/duration into tasks/duration."""
-    return build_task(
-        spec_dir=project_root / "specs" / "duration",
-        output_dir=project_root / "tasks" / "duration",
     )

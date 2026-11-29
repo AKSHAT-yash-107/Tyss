@@ -41,9 +41,12 @@ def build_task_cmd(
 ) -> None:
     """Build a Harbor task bundle under tasks/<task> from specs/<task>."""
     result = build_task(root / "specs" / task, root / "tasks" / task)
+    sha_prefix = (result.validation.reference_patch_sha256 or "")[:12]
     console.print(
-        f"Built {result.task_name} -> {result.output_dir} "
-        f"({len(result.generated_files)} files, patch={result.reference_patch_sha256[:12]})"
+        f"Built {result.spec.task_name} -> {result.output_dir} "
+        f"({len(result.generated_files)} files, rules={len(result.spec.rules)}, "
+        f"tests={result.validation.expected_feature_test_count}, "
+        f"mutants={len(result.validation.mutant_ids)}, patch={sha_prefix})"
     )
 
 

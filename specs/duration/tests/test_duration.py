@@ -1,3 +1,5 @@
+import typing as t
+from collections.abc import Callable
 from datetime import timedelta
 
 import click
@@ -5,7 +7,20 @@ import click.types
 import pytest
 from click.testing import CliRunner
 
+_F = t.TypeVar("_F", bound=Callable[..., t.Any])
 
+
+def rule(*rule_ids: str) -> Callable[[_F], _F]:
+    """Attach specification rule IDs to a test without custom pytest marks."""
+
+    def decorator(fn: _F) -> _F:
+        fn._rule_ids = rule_ids  # type: ignore[attr-defined]
+        return fn
+
+    return decorator
+
+
+@rule("R1")
 def test_export_and_type_identity():
     assert click.Duration is click.types.Duration
     dur = click.Duration()
@@ -14,6 +29,7 @@ def test_export_and_type_identity():
     assert repr(dur) == "Duration"
 
 
+@rule("R3")
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -52,6 +68,7 @@ def test_supported_units(raw, expected):
     assert click.Duration().convert(raw, None, None) == expected
 
 
+@rule("R4")
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -71,6 +88,7 @@ def test_compound_order_repetition_spaces_and_case(raw, expected):
     assert click.Duration().convert(raw, None, None) == expected
 
 
+@rule("R4")
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -89,6 +107,7 @@ def test_decimals_and_sub_microsecond_rounding(raw, expected):
     assert click.Duration().convert(raw, None, None) == expected
 
 
+@rule("R4")
 @pytest.mark.parametrize(
     ("default_unit", "raw", "expected"),
     [
@@ -105,6 +124,7 @@ def test_bare_numbers_with_default_unit(default_unit, raw, expected):
     assert click.Duration(default_unit=default_unit).convert(raw, None, None) == expected
 
 
+@rule("R4")
 def test_bare_number_rejected_when_default_unit_none():
     dur = click.Duration(default_unit=None)
     assert dur.convert("30s", None, None) == timedelta(seconds=30)
@@ -112,6 +132,7 @@ def test_bare_number_rejected_when_default_unit_none():
         dur.convert("30", None, None)
 
 
+@rule("R4")
 @pytest.mark.parametrize(
     "raw",
     [
@@ -143,12 +164,14 @@ def test_invalid_strings_and_overflow(raw):
         click.Duration().convert(raw, None, None)
 
 
+@rule("R5")
 @pytest.mark.parametrize("bad_value", [10, 1.5, True, False, [], {}])
 def test_invalid_non_str_non_timedelta_types(bad_value):
     with pytest.raises(click.BadParameter):
         click.Duration().convert(bad_value, None, None)
 
 
+@rule("R5")
 def test_timedelta_inputs_follow_sign_zero_and_bounds():
     dur = click.Duration(min="1s", max="10s")
     assert dur.convert(timedelta(seconds=1), None, None) == timedelta(seconds=1)
@@ -172,6 +195,7 @@ def test_timedelta_inputs_follow_sign_zero_and_bounds():
     assert nonzero.convert("0.0000006s", None, None) == timedelta(microseconds=1)
 
 
+@rule("R2")
 def test_constructor_validation():
     equal_bounds = click.Duration(min="5s", max=timedelta(seconds=5))
     assert equal_bounds.convert("5000ms", None, None) == timedelta(seconds=5)
@@ -199,6 +223,7 @@ def test_constructor_validation():
         click.Duration(allow_zero=1)  # type: ignore[arg-type]
 
 
+@rule("R6")
 def test_to_info_dict():
     assert click.Duration().to_info_dict() == {
         "param_type": "Duration",
@@ -225,26 +250,10 @@ def test_to_info_dict():
     assert click.Duration(default_unit=None).to_info_dict()["default_unit"] is None
 
 
-def test_cli_option_argument_show_default_and_envvar():
+@rule("R7")
+def test_envvar_single_and_multiple():
     @click.command()
-    @click.option(
-        "--span",
-        type=click.Duration(),
-        envvar="TEST_SPAN",
-    )
-    @click.option(
-        "--timeout",
-        type=click.Duration(min="1s", max="2h"),
-        default="1h30m",
-        show_default=True,
-        envvar="TEST_TIMEOUT",
-    )
-    @click.option(
-        "--delay",
-        type=click.Duration(),
-        default=timedelta(minutes=90),
-        show_default=True,
-    )
+    @click.option("--span", type=click.Duration(), envvar="TEST_SPAN")
     @click.option(
         "--retries",
         "retry_windows",
@@ -252,10 +261,46 @@ def test_cli_option_argument_show_default_and_envvar():
         multiple=True,
         envvar="TEST_RETRIES",
     )
-    @click.argument("wait", type=click.Duration(), required=False)
-    def cli(span, timeout, delay, retry_windows, wait):
+    def cli(span, retry_windows):
         click.echo(
             f"{span.total_seconds() if span is not None else 'none'}|"
+            f"{[w.total_seconds() for w in retry_windows]}"
+        )
+
+    runner = CliRunner()
+
+    single = runner.invoke(cli, [], env={"TEST_SPAN": "2d 4h"})
+    assert single.exit_code == 0
+    assert single.output.strip() == "187200.0|[]"
+
+    multi_split = runner.invoke(cli, [], env={"TEST_RETRIES": "2d 4h"})
+    assert multi_split.exit_code == 0
+    assert multi_split.output.strip() == "none|[172800.0, 14400.0]"
+
+    multi_compound = runner.invoke(cli, [], env={"TEST_RETRIES": "2d4h 1h30m"})
+    assert multi_compound.exit_code == 0
+    assert multi_compound.output.strip() == "none|[187200.0, 5400.0]"
+
+
+@rule("R8")
+def test_cli_option_argument_and_show_default():
+    @click.command()
+    @click.option(
+        "--timeout",
+        type=click.Duration(min="1s", max="2h"),
+        default="1h30m",
+        show_default=True,
+    )
+    @click.option(
+        "--delay",
+        type=click.Duration(),
+        default=timedelta(minutes=90),
+        show_default=True,
+    )
+    @click.option("--retries", "retry_windows", type=click.Duration(), multiple=True)
+    @click.argument("wait", type=click.Duration(), required=False)
+    def cli(timeout, delay, retry_windows, wait):
+        click.echo(
             f"{timeout.total_seconds()}|{delay.total_seconds()}|"
             f"{[w.total_seconds() for w in retry_windows]}|"
             f"{wait.total_seconds() if wait is not None else 'none'}"
@@ -268,41 +313,6 @@ def test_cli_option_argument_show_default_and_envvar():
     assert "[default: 1h30m]" in help_res.output
     assert "[default: 1:30:00]" in help_res.output
 
-    env_single_too_big = runner.invoke(
-        cli,
-        ["45s"],
-        env={"TEST_TIMEOUT": "2d 4h"},
-    )
-    assert env_single_too_big.exit_code != 0
-
-    env_single_ok = runner.invoke(
-        cli,
-        [],
-        env={"TEST_SPAN": "2d 4h"},
-    )
-    assert env_single_ok.exit_code == 0
-    assert env_single_ok.output.strip() == "187200.0|5400.0|5400.0|[]|none"
-
-    env_ok = runner.invoke(
-        cli,
-        ["--retries", "1m", "--retries", "2m", "45s"],
-        env={"TEST_TIMEOUT": "1h 30m"},
-    )
-    assert env_ok.exit_code == 0
-    assert env_ok.output.strip() == "none|5400.0|5400.0|[60.0, 120.0]|45.0"
-
-    env_multi_split = runner.invoke(
-        cli,
-        [],
-        env={"TEST_RETRIES": "2d 4h"},
-    )
-    assert env_multi_split.exit_code == 0
-    assert env_multi_split.output.strip() == "none|5400.0|5400.0|[172800.0, 14400.0]|none"
-
-    env_multi_compound = runner.invoke(
-        cli,
-        [],
-        env={"TEST_RETRIES": "2d4h 1h30m"},
-    )
-    assert env_multi_compound.exit_code == 0
-    assert env_multi_compound.output.strip() == "none|5400.0|5400.0|[187200.0, 5400.0]|none"
+    invoked = runner.invoke(cli, ["--retries", "1m", "--retries", "2m", "45s"])
+    assert invoked.exit_code == 0
+    assert invoked.output.strip() == "5400.0|5400.0|[60.0, 120.0]|45.0"

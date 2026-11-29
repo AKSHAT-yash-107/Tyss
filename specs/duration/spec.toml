@@ -7,16 +7,22 @@ keywords = ["python", "click", "cli", "duration", "param-type"]
 [metadata]
 repo = "pallets/click"
 repo_url = "https://github.com/pallets/click.git"
-click_version = "8.5.1"
+base_version = "8.5.1"
 base_commit = "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1"
 feature = "duration"
 allowed_reference_files = ["src/click/__init__.py", "src/click/types.py"]
-test_file_dest = "tests/test_types/test_Duration.py"
+reference_patch_path = "solution.patch"
+alternative_patch_path = "solutions/alternative.patch"
+alternative_author = "Antigravity (Gemini session; non-independent, had seen solution.patch)"
+feature_test_path = "tests/test_duration.py"
+feature_test_dest = "tests/test_types/test_Duration.py"
+test_suite_path = "tests"
 
 [container]
 base_image = "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
 pytest_version = "9.2.0"
 flit_core_version = "3.12.0"
+apt_packages = ["less"]
 agent_user = "agent"
 verifier_runner_user = "verifier"
 workdir = "/workspace"
@@ -25,3 +31,142 @@ timeout_sec = 600.0
 cpus = 2
 memory_mb = 2048
 storage_mb = 4096
+
+[instruction]
+title = "Implement `click.Duration` Parameter Type"
+intro = "Implement a `Duration` parameter type for `pallets/click` (checked out at `/workspace`, commit `cf19179e8e2fd54c601378cec9e0d21bb12b6fb1`) that parses human-readable duration strings and `datetime.timedelta` values into non-negative `datetime.timedelta` objects."
+
+[[rules]]
+rule_id = "R1"
+order = 1
+title = "Class Definition & Public Export"
+details = [
+  "Define `Duration` in `src/click/types.py` as a subclass of `ParamType[timedelta]` with `name = \"duration\"`.",
+  "Export `Duration` from `src/click/__init__.py` as `click.Duration`.",
+  "Keep `import click` compliant with Click's existing import-allowlist test (`tests/test_imports.py`): do not introduce disallowed top-level module imports into `click`.",
+]
+
+[[rules]]
+rule_id = "R2"
+order = 2
+title = "Initializer Signature & Argument Validation"
+details = [
+  "Signature:\n  `Duration(min: timedelta | str | None = None, max: timedelta | str | None = None, allow_zero: bool = True, default_unit: str | None = \"s\")`",
+  "`allow_zero` must be a `bool`; passing any other type raises `TypeError`. Store on `self.allow_zero`.",
+  "`default_unit` must be `None` or a supported case-insensitive unit alias (with surrounding whitespace trimmed). Passing a non-`str` / non-`None` value raises `TypeError`; passing an empty or unrecognized string raises `ValueError`. Store the normalized canonical short unit string (`\"w\"`, `\"d\"`, `\"h\"`, `\"m\"`, `\"s\"`, or `\"ms\"`) or `None` on `self.default_unit`.",
+  "`min` and `max` may each be `None`, `datetime.timedelta`, or a valid duration `str` (parsed using the same unit rules and `default_unit` setting). Passing any other type raises `TypeError`. Passing a negative `timedelta`, invalid duration string, or overflowing value raises `ValueError`.",
+  "Store resolved bounds on `self.min` and `self.max` as `timedelta | None`.",
+  "If both `min` and `max` are set and `self.min > self.max`, raise `ValueError`. Equality (`min == max`) is allowed; bounds are **inclusive** (`min <= value <= max`).",
+]
+
+[[rules]]
+rule_id = "R3"
+order = 3
+title = "Supported Units (Case-Insensitive)"
+details = [
+  "Weeks (`604,800` seconds): `\"w\"`, `\"wk\"`, `\"wks\"`, `\"week\"`, `\"weeks\"`",
+  "Days (`86,400` seconds): `\"d\"`, `\"day\"`, `\"days\"`",
+  "Hours (`3,600` seconds): `\"h\"`, `\"hr\"`, `\"hrs\"`, `\"hour\"`, `\"hours\"`",
+  "Minutes (`60` seconds): `\"m\"`, `\"min\"`, `\"mins\"`, `\"minute\"`, `\"minutes\"`",
+  "Seconds (`1` second): `\"s\"`, `\"sec\"`, `\"secs\"`, `\"second\"`, `\"seconds\"`",
+  "Milliseconds (`0.001` seconds): `\"ms\"`, `\"msec\"`, `\"msecs\"`, `\"millisecond\"`, `\"milliseconds\"`",
+]
+
+[[rules]]
+rule_id = "R4"
+order = 4
+title = "Duration String Grammar, Ordering, Spaces, Decimals, Rounding, and Overflow"
+details = [
+  "Leading and trailing whitespace is trimmed.",
+  "An optional single leading `+` immediately before the first digit or `.` is accepted (`\"+30s\"`, `\"+.5\"`), while `\"+ 30s\"` and any `-` sign anywhere fail with `BadParameter`. Empty or whitespace-only strings fail with `BadParameter`.",
+  "Number syntax accepts ASCII digits only (`[0-9]`): integers (`10`), standard decimals (`1.5`), leading-dot decimals (`\".5\"`), and trailing-dot decimals (`\"1.\"`). Bare `\".\"`, underscores (`1_000`), scientific notation (`1e3`), `nan`, `inf`, and non-ASCII digits fail with `BadParameter`.",
+  "Whitespace between a number and its unit is allowed (`\"10 s\"`, `\"500 ms\"`, `\"1 h 30 m\"`). Adjacent `<number><unit>` tokens may appear with or without separating whitespace (`\"1h30m\"`, `\"1h 30m\"`).",
+  "**Unit order and repeated units:** Units in a compound expression may appear in any order (`\"30m1h\"` equals `\"1h30m\"`), and units may repeat (`\"1h30m15m\"` equals `timedelta(hours=1, minutes=45)`); all components sum additively.",
+  "**Bare numbers:** A bare number without a unit is allowed only when it constitutes the entire trimmed input (`\"30\"`, `\".5\"`, `\"1.\"`, `\"+2.5\"`). When `self.default_unit` is set, the bare number is interpreted in that unit; when `self.default_unit is None`, bare numbers fail with `BadParameter`. Compound strings where any token omits a unit (e.g., `\"1m 30\"`, `\"1h 2m 3\"`) fail with `BadParameter`.",
+  "**Sub-microsecond rounding:** Compute the sum in exact decimal microseconds and round to the nearest integer microsecond using Python's round-half-to-even (`ROUND_HALF_EVEN`), e.g. `\"0.0000004s\"` -> `timedelta(0)`, `\"0.0000006s\"` -> `timedelta(microseconds=1)`, `\"0.0005ms\"` -> `timedelta(0)`, `\"0.0015ms\"` -> `timedelta(microseconds=2)`. If rounding yields `timedelta(0)` while `allow_zero=False`, raise `BadParameter`.",
+  "**Huge / overflowing values:** Any string whose value exceeds `datetime.timedelta.max` must fail cleanly with `BadParameter` (`self.fail(..., param, ctx)`), never raising an uncaught `OverflowError`.",
+]
+
+[[rules]]
+rule_id = "R5"
+order = 5
+title = "`timedelta` and Other Input Values in `convert(value, param, ctx)`"
+details = [
+  "Only `str` and `datetime.timedelta` values are accepted; other types (including `int`, `float`, `bool`) fail with `BadParameter`.",
+  "`datetime.timedelta` inputs follow the exact same sign, `allow_zero`, and inclusive `min`/`max` rules as parsed strings: negative values fail with `BadParameter`, `timedelta(0)` fails when `allow_zero=False`, and values `< self.min` or `> self.max` fail with `BadParameter`.",
+]
+
+[[rules]]
+rule_id = "R6"
+order = 6
+title = "`to_info_dict()` Contract"
+details = [
+  "Return a JSON-serializable dictionary merging `super().to_info_dict()` (`\"param_type\": \"Duration\"`, `\"name\": \"duration\"`) with exact keys and value formats:\n  - `\"min\"`: `self.min.total_seconds()` (`float`) if `self.min is not None` else `None`\n  - `\"max\"`: `self.max.total_seconds()` (`float`) if `self.max is not None` else `None`\n  - `\"allow_zero\"`: `self.allow_zero` (`bool`)\n  - `\"default_unit\"`: `self.default_unit` (normalized canonical short unit `str`, or `None`)",
+]
+
+[[rules]]
+rule_id = "R7"
+order = 7
+title = "Environment Variables with `multiple=True`"
+details = [
+  "`Duration` inherits `ParamType.split_envvar_value` unchanged (`envvar_list_splitter = None`, splitting on whitespace only when `multiple=True`).",
+  "With `multiple=False`, `ENVVAR=\"2d 4h\"` passes `\"2d 4h\"` intact and produces `timedelta(days=2, hours=4)`.",
+  "With `multiple=True`, Click splits `ENVVAR=\"2d 4h\"` on whitespace into `[\"2d\", \"4h\"]`, producing `(timedelta(days=2), timedelta(hours=4))`; space-free tokens such as `\"2d4h 1h30m\"` yield `(timedelta(days=2, hours=4), timedelta(hours=1, minutes=30))`.",
+]
+
+[[rules]]
+rule_id = "R8"
+order = 8
+title = "CLI Options, Arguments, Defaults, and `show_default` Help Format"
+details = [
+  "Work cleanly with `@click.option`, `@click.argument`, `multiple=True`, `default=...` (`str` or `timedelta`), `show_default=True`, and `envvar`.",
+  "With `show_default=True`, Click renders `[default: <str(default)>]`: e.g., `default=\"1h30m\"` produces `[default: 1h30m]`, and `default=timedelta(minutes=90)` produces `[default: 1:30:00]`.",
+]
+
+[[mutants]]
+mutant_id = "M1"
+rule_id = "R1"
+description = "Wrong ParamType.name attribute ('dur' instead of 'duration')"
+patch_path = "mutants/m1_name.patch"
+
+[[mutants]]
+mutant_id = "M2"
+rule_id = "R2"
+description = "Skip min > max check in Duration.__init__"
+patch_path = "mutants/m2_min_gt_max.patch"
+
+[[mutants]]
+mutant_id = "M3"
+rule_id = "R3"
+description = "Omit week aliases 'wk' and 'wks' from supported units"
+patch_path = "mutants/m3_missing_week_aliases.patch"
+
+[[mutants]]
+mutant_id = "M4"
+rule_id = "R4"
+description = "Truncate sub-microseconds via int() instead of ROUND_HALF_EVEN"
+patch_path = "mutants/m4_truncate_microseconds.patch"
+
+[[mutants]]
+mutant_id = "M5"
+rule_id = "R5"
+description = "Pass timedelta objects through convert() without sign/zero/bounds checks"
+patch_path = "mutants/m5_unvalidated_timedelta.patch"
+
+[[mutants]]
+mutant_id = "M6"
+rule_id = "R6"
+description = "Return raw timedelta objects instead of total_seconds() floats in to_info_dict()"
+patch_path = "mutants/m6_raw_timedelta_info_dict.patch"
+
+[[mutants]]
+mutant_id = "M7"
+rule_id = "R7"
+description = "Override envvar_list_splitter = ',' instead of inheriting None whitespace splitting"
+patch_path = "mutants/m7_envvar_splitter.patch"
+
+[[mutants]]
+mutant_id = "M8"
+rule_id = "R8"
+description = "Override Duration.is_composite = True and arity = 2, breaking CLI option and argument parsing"
+patch_path = "mutants/m8_cli_arity.patch"

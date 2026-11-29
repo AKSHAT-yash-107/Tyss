@@ -20,7 +20,7 @@ class Settings(BaseSettings):
 
     # Google Gemini AI configuration
     gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
-    gemini_model: str = Field(default="gemini-3.8-flash", validation_alias="GEMINI_MODEL")
+    gemini_model: str = Field(default="gemini-3.5-flash-lite", validation_alias="GEMINI_MODEL")
     gemini_timeout_sec: float = Field(default=60.0, validation_alias="GEMINI_TIMEOUT_SEC", gt=0)
     gemini_max_retries: int = Field(default=3, validation_alias="GEMINI_MAX_RETRIES", ge=0)
 

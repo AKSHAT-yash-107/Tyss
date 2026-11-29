@@ -11,7 +11,7 @@ RUN git clone --depth 1 --branch 8.5.1 https://github.com/pallets/click.git /opt
     && git -C /opt/click-clean rev-parse HEAD | grep -qx "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1" \
     && pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/click-clean
 
-COPY test_duration.py /tests/test_duration.py
+COPY test_duration.py /tests/feature_test.py
 COPY verify_helpers.py /tests/verify_helpers.py
 COPY test.sh /tests/test.sh
 
@@ -20,10 +20,10 @@ RUN mkdir -p /tmp/baseline-cache /tmp/feature-cache \
     && PYTHONDONTWRITEBYTECODE=1 pytest \
         -c /opt/click-clean/pyproject.toml \
         --rootdir=/opt/click-clean \
-        --junitxml=/opt/click-baseline-junit.xml \
+        --junitxml=/opt/baseline-junit.xml \
         -o cache_dir=/tmp/baseline-cache \
         -q /opt/click-clean/tests \
-    && cp /tests/test_duration.py /opt/click-clean/tests/test_types/test_Duration.py \
+    && cp /tests/feature_test.py /opt/click-clean/tests/test_types/test_Duration.py \
     && PYTHONDONTWRITEBYTECODE=1 python /tests/verify_helpers.py record-expected \
         --repo /opt/click-clean \
         --feature-test /opt/click-clean/tests/test_types/test_Duration.py \
@@ -31,11 +31,11 @@ RUN mkdir -p /tmp/baseline-cache /tmp/feature-cache \
     && rm -f /opt/click-clean/tests/test_types/test_Duration.py \
     && rm -rf /tmp/baseline-cache /tmp/feature-cache \
     && chown -R root:root /opt/click-clean /tests \
-        /opt/click-baseline-junit.xml /opt/expected-feature-tests.json \
+        /opt/baseline-junit.xml /opt/expected-feature-tests.json \
     && chmod -R a+rX,go-w /opt/click-clean \
     && chmod 755 /tests \
     && chmod 755 /tests/test.sh \
-    && chmod 644 /tests/test_duration.py /tests/verify_helpers.py \
-        /opt/click-baseline-junit.xml /opt/expected-feature-tests.json
+    && chmod 644 /tests/feature_test.py /tests/verify_helpers.py \
+        /opt/baseline-junit.xml /opt/expected-feature-tests.json
 
 WORKDIR /opt/click-clean

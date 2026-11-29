@@ -19,6 +19,8 @@ from pydantic import (
 )
 
 _SHA1_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_ORG_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_TEST_TIMEOUT_SECONDS = 3600
 
 
@@ -89,7 +91,23 @@ def _validate_non_negative_duration(value: float) -> float:
     return value
 
 
+def _validate_identifier(value: str) -> str:
+    """Validate short alphanumeric identifiers like rule_id and mutant_id."""
+    if not _IDENTIFIER_RE.fullmatch(value):
+        raise ValueError(f"Identifier {value!r} must match {_IDENTIFIER_RE.pattern}.")
+    return value
+
+
+def _validate_org_name(value: str) -> str:
+    """Validate task_name in org/name format without path traversal."""
+    if not _ORG_NAME_RE.fullmatch(value) or ".." in value:
+        raise ValueError(f"Task name {value!r} must be in 'org/name' format.")
+    return value
+
+
 NonEmptyStr = Annotated[str, AfterValidator(_require_non_empty)]
+IdentifierStr = Annotated[str, AfterValidator(_validate_identifier)]
+OrgNameStr = Annotated[str, AfterValidator(_validate_org_name)]
 Sha1HexStr = Annotated[str, AfterValidator(_validate_sha1_hex)]
 RelativeDirStr = Annotated[str, AfterValidator(_validate_working_directory)]
 RelativeFileStr = Annotated[str, AfterValidator(_validate_affected_file)]
@@ -176,10 +194,131 @@ class EvaluationResult(BaseModel):
         return self
 
 
+class Rule(BaseModel):
+    """A single numbered specification requirement linked to tests and mutants."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rule_id: IdentifierStr
+    order: int = Field(ge=1)
+    title: NonEmptyStr
+    details: list[NonEmptyStr] = Field(min_length=1)
+
+
+class Mutant(BaseModel):
+    """A targeted single-rule regression patch used to verify test sensitivity."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mutant_id: IdentifierStr
+    rule_id: IdentifierStr
+    description: NonEmptyStr
+    patch_path: RelativeFileStr
+
+
+class TaskContainerConfig(BaseModel):
+    """Container and environment configuration for building a Harbor task bundle."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    base_image: NonEmptyStr
+    pytest_version: NonEmptyStr
+    flit_core_version: NonEmptyStr
+    apt_packages: list[NonEmptyStr] = Field(default_factory=list)
+    agent_user: NonEmptyStr = "agent"
+    verifier_runner_user: NonEmptyStr = "verifier"
+    workdir: NonEmptyStr = "/workspace"
+    verifier_repo_dir: NonEmptyStr = "/opt/repo-clean"
+    timeout_sec: float = Field(default=600.0, gt=0)
+    cpus: int = Field(default=2, ge=1)
+    memory_mb: int = Field(default=2048, ge=256)
+    storage_mb: int = Field(default=4096, ge=512)
+
+
+class TaskSpec(BaseModel):
+    """Canonical specification for a deterministic Harbor feature-development task."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_name: OrgNameStr
+    version: NonEmptyStr
+    description: NonEmptyStr
+    keywords: list[NonEmptyStr] = Field(default_factory=list)
+    repo: NonEmptyStr
+    repo_url: HttpUrl
+    base_version: NonEmptyStr
+    base_commit: Sha1HexStr
+    feature: NonEmptyStr
+    title: NonEmptyStr
+    intro: NonEmptyStr
+    allowed_reference_files: list[RelativeFileStr] = Field(min_length=1)
+    reference_patch_path: RelativeFileStr = "solution.patch"
+    alternative_patch_path: RelativeFileStr | None = None
+    alternative_author: NonEmptyStr | None = None
+    feature_test_path: RelativeFileStr
+    feature_test_dest: RelativeFileStr
+    test_suite_path: RelativeDirStr = "tests"
+    rules: list[Rule] = Field(min_length=1)
+    mutants: list[Mutant] = Field(default_factory=list)
+    container: TaskContainerConfig
+
+    @model_validator(mode="after")
+    def _validate_rules_and_mutants(self) -> TaskSpec:
+        rule_ids = [rule.rule_id for rule in self.rules]
+        if len(set(rule_ids)) != len(rule_ids):
+            raise ValueError("Rule IDs within a TaskSpec must be unique.")
+
+        orders = sorted(rule.order for rule in self.rules)
+        if orders != list(range(1, len(self.rules) + 1)):
+            raise ValueError("Rule order values must be contiguous starting at 1.")
+
+        mutant_ids = [mutant.mutant_id for mutant in self.mutants]
+        if len(set(mutant_ids)) != len(mutant_ids):
+            raise ValueError("Mutant IDs within a TaskSpec must be unique.")
+
+        known_rules = set(rule_ids)
+        for mutant in self.mutants:
+            if mutant.rule_id not in known_rules:
+                raise ValueError(
+                    f"Mutant {mutant.mutant_id!r} references unknown rule {mutant.rule_id!r}."
+                )
+        return self
+
+
+class ValidationResult(BaseModel):
+    """Structured validation summary produced when checking and building a TaskSpec."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_name: NonEmptyStr
+    valid: bool
+    expected_feature_test_count: int = Field(ge=0)
+    rule_coverage: dict[str, list[str]]
+    missing_rule_tests: list[str] = Field(default_factory=list)
+    unlinked_tests: list[str] = Field(default_factory=list)
+    reference_patch_sha256: NonEmptyStr | None = None
+    alternative_patch_sha256: NonEmptyStr | None = None
+    mutant_ids: tuple[str, ...] = ()
+    errors: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_outcome_consistency(self) -> ValidationResult:
+        if self.valid and (self.errors or self.missing_rule_tests or self.unlinked_tests):
+            raise ValueError(
+                "Valid ValidationResult cannot have errors, missing_rule_tests, or unlinked_tests."
+            )
+        return self
+
+
 __all__ = [
     "BenchmarkTask",
     "EvaluationResult",
     "MAX_TEST_TIMEOUT_SECONDS",
+    "Mutant",
     "RepositorySnapshot",
+    "Rule",
+    "TaskContainerConfig",
+    "TaskSpec",
     "TestSpecification",
+    "ValidationResult",
 ]

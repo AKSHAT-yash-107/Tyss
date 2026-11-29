@@ -29,7 +29,7 @@ if ! python /tests/verify_helpers.py apply-src \
     exit 0
 fi
 
-cp /tests/test_duration.py "/opt/click-clean/tests/test_types/test_Duration.py"
+cp /tests/feature_test.py "/opt/click-clean/tests/test_types/test_Duration.py"
 chmod 644 "/opt/click-clean/tests/test_types/test_Duration.py"
 
 mkdir -p "$PYTEST_REPORT_DIR" "$PYTEST_CACHE_DIR" "$PYTEST_TMPDIR"
@@ -47,7 +47,7 @@ set -e
 
 if python /tests/verify_helpers.py verify-report \
     --pytest-exit-code "$PYTEST_EC" \
-    --baseline-junit /opt/click-baseline-junit.xml \
+    --baseline-junit /opt/baseline-junit.xml \
     --expected-feature /opt/expected-feature-tests.json \
     --actual-junit "$PYTEST_REPORT_DIR/junit.xml"; then
     echo "1" > "$REWARD_FILE"
