@@ -1,0 +1,123 @@
+--- a/src/state_machine/workflow.py
++++ b/src/state_machine/workflow.py
+@@ -1,4 +1,4 @@
+-"""Workflow execution state machine with terminal-state and retry bugs."""
++"""Workflow execution state machine with terminal-state and idempotency integrity."""
+ 
+ from __future__ import annotations
+ 
+@@ -36,7 +36,7 @@
+ 
+ 
+ class WorkflowMachine:
+-    """Deterministic state machine with retry limits and idempotent commands."""
++    """Deterministic state machine with retry limits and operation-scoped idempotency."""
+ 
+     def __init__(self, job_id: str, max_retries: int = 2) -> None:
+         if not job_id.strip():
+@@ -48,7 +48,7 @@
+         self._state = JobState.PENDING
+         self._attempt = 0
+         self._history: list[TransitionRecord] = []
+-        self._last_idempotency_key: str | None = None
++        self._last_command: tuple[str, str] | None = None
+ 
+     @property
+     def job_id(self) -> str:
+@@ -78,7 +78,7 @@
+     def start(self, idempotency_key: str) -> JobState:
+         """Transition PENDING -> RUNNING on initial attempt."""
+         self._require_key(idempotency_key)
+-        if self._state == JobState.RUNNING and self._last_idempotency_key == idempotency_key:
++        if self._state == JobState.RUNNING and self._last_command == ("start", idempotency_key):
+             return self._state
+         if self._state != JobState.PENDING:
+             raise InvalidTransitionError(f"Cannot start job in state {self._state}.")
+@@ -86,7 +86,7 @@
+         prev = self._state
+         self._attempt = 1
+         self._state = JobState.RUNNING
+-        self._last_idempotency_key = idempotency_key
++        self._last_command = ("start", idempotency_key)
+         self._history.append(
+             TransitionRecord(prev, self._state, "start", self._attempt)
+         )
+@@ -95,14 +95,14 @@
+     def succeed(self, idempotency_key: str) -> JobState:
+         """Transition RUNNING -> SUCCEEDED."""
+         self._require_key(idempotency_key)
+-        if self._last_idempotency_key == idempotency_key:
++        if self._state == JobState.SUCCEEDED and self._last_command == ("succeed", idempotency_key):
+             return self._state
+         if self._state != JobState.RUNNING:
+             raise InvalidTransitionError(f"Cannot succeed job in state {self._state}.")
+ 
+         prev = self._state
+         self._state = JobState.SUCCEEDED
+-        self._last_idempotency_key = idempotency_key
++        self._last_command = ("succeed", idempotency_key)
+         self._history.append(
+             TransitionRecord(prev, self._state, "succeed", self._attempt)
+         )
+@@ -113,7 +113,10 @@
+         self._require_key(idempotency_key)
+         if not reason.strip():
+             raise ValueError("Failure reason must not be empty.")
+-        if self._last_idempotency_key == idempotency_key:
++        if (
++            self._state in {JobState.FAILED, JobState.DEAD_LETTER}
++            and self._last_command == ("fail", idempotency_key)
++        ):
+             return self._state
+         if self._state != JobState.RUNNING:
+             raise InvalidTransitionError(f"Cannot fail job in state {self._state}.")
+@@ -123,7 +126,7 @@
+             self._state = JobState.FAILED
+         else:
+             self._state = JobState.DEAD_LETTER
+-        self._last_idempotency_key = idempotency_key
++        self._last_command = ("fail", idempotency_key)
+         self._history.append(
+             TransitionRecord(prev, self._state, "fail", self._attempt, reason=reason)
+         )
+@@ -132,17 +135,17 @@
+     def retry(self, idempotency_key: str) -> JobState:
+         """Transition FAILED -> RUNNING when retry budget remains."""
+         self._require_key(idempotency_key)
+-        self._attempt += 1
+-        if self._state == JobState.RUNNING and self._last_idempotency_key == idempotency_key:
++        if self._state == JobState.RUNNING and self._last_command == ("retry", idempotency_key):
+             return self._state
+         if self._state != JobState.FAILED:
+             raise InvalidTransitionError(f"Cannot retry job in state {self._state}.")
+-        if self._attempt >= self._max_retries + 1:
++        if self._attempt > self._max_retries:
+             raise InvalidTransitionError("Retry budget exhausted.")
+ 
+         prev = self._state
++        self._attempt += 1
+         self._state = JobState.RUNNING
+-        self._last_idempotency_key = idempotency_key
++        self._last_command = ("retry", idempotency_key)
+         self._history.append(
+             TransitionRecord(prev, self._state, "retry", self._attempt)
+         )
+@@ -153,14 +156,14 @@
+         self._require_key(idempotency_key)
+         if not reason.strip():
+             raise ValueError("Cancellation reason must not be empty.")
+-        if self._last_idempotency_key == idempotency_key:
++        if self._state == JobState.CANCELLED and self._last_command == ("cancel", idempotency_key):
+             return self._state
+-        if self._state == JobState.CANCELLED:
+-            raise InvalidTransitionError("Job is already cancelled.")
++        if self._state in TERMINAL_STATES:
++            raise InvalidTransitionError(f"Cannot cancel job in terminal state {self._state}.")
+ 
+         prev = self._state
+         self._state = JobState.CANCELLED
+-        self._last_idempotency_key = idempotency_key
++        self._last_command = ("cancel", idempotency_key)
+         self._history.append(
+             TransitionRecord(prev, self._state, "cancel", self._attempt, reason=reason)
+         )

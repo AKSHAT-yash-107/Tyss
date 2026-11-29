@@ -54,3 +54,58 @@ Thumbs.db
 **/.taste-skill/chrome-*
 **/.taste-skill/gate-hook-missing.txt
 **/.taste-skill/rendered.html
+# GSD generated installation artifacts
+.agents/.gsd-staging/
+.agents/agents/
+.agents/gsd-core/
+.agents/scripts/
+.agents/hooks/
+
+# Third-party GSD skill bundle
+.agents/skills/gsd-*/
+
+# Machine-specific Antigravity configuration
+.agents/settings.json
+# Antigravity / GSD machine-specific runtime
+.agents/settings.json
+.agents/hooks/
+.agents/.gsd-staging/
+
+# Third-party GSD installation
+.agents/agents/
+.agents/gsd-core/
+.agents/scripts/
+.agents/skills/gsd-*/
+
+# Third-party design skill installations
+.agents/skills/design-taste-frontend/
+.agent/skills/impeccable/
+# Local Antigravity integrations
+.agent/
+.agents/
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Local IDE agents and integrations
+.agent/
+.agents/
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+
+# Runtime data
+data/
+artifacts/
+workspaces/
+*.db
+*.sqlite
+*.sqlite3
+.agent/
+.agents/
+.agent/
+.agents/

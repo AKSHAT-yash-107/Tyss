@@ -1,0 +1,85 @@
+--- a/src/data_pipeline/pipeline.py
++++ b/src/data_pipeline/pipeline.py
+@@ -1,4 +1,4 @@
+-"""Incremental ETL aggregation pipeline with watermark and idempotency bugs."""
++"""Incremental ETL aggregation pipeline with atomic, idempotent UTC bucketing."""
+ 
+ from __future__ import annotations
+ 
+@@ -41,42 +41,46 @@
+         return self._state.buckets.get((tenant_id, bucket_date))
+ 
+     def process_batch(self, events: list[EventRecord]) -> BatchReport:
+-        """Process a batch of events incrementally and return a BatchReport."""
++        """Process a batch of events atomically and idempotently."""
++        for event in events:
++            _validate_event(event)
++
+         accepted = 0
+         skipped_duplicate = 0
+         skipped_late = 0
+-        batch_seen: set[str] = set()
+-        max_seen_at: datetime | None = self._state.last_watermark
++        staged_processed = set(self._state.processed_event_ids)
++        staged_buckets = dict(self._state.buckets)
++        watermark_utc = (
++            self._to_utc(self._state.last_watermark)
++            if self._state.last_watermark is not None
++            else None
++        )
++        max_seen_at: datetime | None = watermark_utc
+ 
+         for event in events:
+-            _validate_event(event)
+-
+-            if event.event_id in batch_seen:
++            if event.event_id in staged_processed:
+                 skipped_duplicate += 1
+                 continue
+ 
+-            if (
+-                self._state.last_watermark is not None
+-                and event.occurred_at <= self._state.last_watermark
+-            ):
++            occurred_utc = self._to_utc(event.occurred_at)
++            if watermark_utc is not None and occurred_utc < watermark_utc:
+                 skipped_late += 1
+                 continue
+ 
+-            batch_seen.add(event.event_id)
+-            self._state.processed_event_ids.add(event.event_id)
++            staged_processed.add(event.event_id)
+ 
+-            bucket_date = event.occurred_at.date()
++            bucket_date = occurred_utc.date()
+             key = (event.tenant_id, bucket_date)
+-            existing = self._state.buckets.get(key)
++            existing = staged_buckets.get(key)
+             if existing is None:
+-                self._state.buckets[key] = MetricBucket(
++                staged_buckets[key] = MetricBucket(
+                     tenant_id=event.tenant_id,
+                     bucket_date=bucket_date,
+                     event_count=1,
+                     total_amount=event.amount,
+                 )
+             else:
+-                self._state.buckets[key] = MetricBucket(
++                staged_buckets[key] = MetricBucket(
+                     tenant_id=event.tenant_id,
+                     bucket_date=bucket_date,
+                     event_count=existing.event_count + 1,
+@@ -84,9 +88,11 @@
+                 )
+ 
+             accepted += 1
+-            if max_seen_at is None or event.occurred_at > max_seen_at:
+-                max_seen_at = event.occurred_at
++            if max_seen_at is None or occurred_utc > max_seen_at:
++                max_seen_at = occurred_utc
+ 
++        self._state.processed_event_ids = staged_processed
++        self._state.buckets = staged_buckets
+         self._state.last_watermark = max_seen_at
+         return BatchReport(
+             accepted_count=accepted,

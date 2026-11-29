@@ -1,0 +1,27 @@
+[task]
+name = "codeforge/duration"
+version = "0.1.0"
+description = "Implement click.Duration ParamType for pallets/click 8.5.1"
+keywords = ["python", "click", "cli", "duration", "param-type"]
+
+[metadata]
+repo = "pallets/click"
+repo_url = "https://github.com/pallets/click.git"
+click_version = "8.5.1"
+base_commit = "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1"
+feature = "duration"
+allowed_reference_files = ["src/click/__init__.py", "src/click/types.py"]
+test_file_dest = "tests/test_types/test_Duration.py"
+
+[container]
+base_image = "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
+pytest_version = "9.2.0"
+flit_core_version = "3.12.0"
+agent_user = "agent"
+verifier_runner_user = "verifier"
+workdir = "/workspace"
+verifier_repo_dir = "/opt/click-clean"
+timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096

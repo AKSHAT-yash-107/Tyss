@@ -1,13 +1,21 @@
 """CLI entrypoint for CodeForge."""
 
+from pathlib import Path
+
 import typer
 from rich.console import Console
 
 from codeforge import __version__
 from codeforge.config import get_settings
+from codeforge.factory import build_task
 
 app = typer.Typer(name="codeforge", help="CodeForge AI Coding Task Factory CLI")
 console = Console()
+
+
+@app.callback()
+def main() -> None:
+    """CodeForge AI Coding Task Factory CLI."""
 
 
 @app.command()
@@ -20,6 +28,19 @@ def info() -> None:
     console.print(f"Gemini API Key Configured: {settings.gemini_api_key is not None}")
     console.print(f"GitHub Token Configured: {settings.github_token is not None}")
     console.print(f"Docker Eval Image: {settings.codeforge_docker_image}")
+
+
+@app.command("build-task")
+def build_task_cmd(
+    task: str = typer.Argument(..., help="Task name under specs/<task>."),
+    root: Path = typer.Option(Path("."), "--root", help="Project root directory."),
+) -> None:
+    """Build a Harbor task bundle under tasks/<task> from specs/<task>."""
+    result = build_task(root / "specs" / task, root / "tasks" / task)
+    console.print(
+        f"Built {result.task_name} -> {result.output_dir} "
+        f"({len(result.generated_files)} files, patch={result.reference_patch_sha256[:12]})"
+    )
 
 
 if __name__ == "__main__":

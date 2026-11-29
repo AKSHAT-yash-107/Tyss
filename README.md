@@ -11,18 +11,15 @@ Research-grade AI Coding Task Factory and deterministic bug-fix benchmark built 
 ## Quickstart (P0 Bootstrap)
 
 ```powershell
-# 1. Create and activate virtual environment
-uv venv .venv
-.venv\Scripts\Activate.ps1
+# 1. Sync environment and dev dependencies
+uv sync
 
-# 2. Install package with dev dependencies
-uv pip install -e ".[dev]"
-
-# 3. Configure environment variables
+# 2. Configure environment variables
 Copy-Item .env.example .env
 # Edit .env and set GEMINI_API_KEY and GEMINI_MODEL
 
-# 4. Run smoke tests and linter
-pytest
-ruff check src tests
+# 3. Run smoke tests, linter, and formatter check
+uv run pytest
+uv run ruff check
+uv run ruff format --check
 ```

@@ -1,0 +1,3 @@
+# Pure Python standard library implementation.
+# Test runner requirement:
+pytest==9.2.0

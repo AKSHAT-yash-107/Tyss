@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0",
+  "fixture_id": "state_machine",
+  "task_id": "33333333-3333-4333-8333-333333333103",
+  "title": "Fix terminal state integrity, retry boundary, and operation-scoped idempotency in WorkflowMachine",
+  "description": "WorkflowMachine permits cancelling terminal SUCCEEDED/DEAD_LETTER jobs, blocks the final allowed retry due to an off-by-one check while mutating attempt counts on failed calls, and shares idempotency keys across distinct operations. Fix workflow transitions to preserve terminal states, retry limits, and operation-scoped idempotency.",
+  "difficulty": "hard",
+  "bug_category": "state-transition-integrity",
+  "affected_files": [
+    "src/state_machine/workflow.py"
+  ],
+  "editable_files": [
+    "src/state_machine/workflow.py"
+  ],
+  "gold_patch_ref": "oracle/gold.patch",
+  "created_at": "2026-11-29T00:00:00Z",
+  "repository": {
+    "repository_url": "https://github.com/AKSHAT-yash-107/Tyss",
+    "repository_full_name": "codeforge-fixtures/state_machine",
+    "commit_sha": "c3d4e5f60718293a4b5c6d7e8f90123456789abc",
+    "default_branch": "main",
+    "captured_at": "2026-11-29T00:00:00Z",
+    "tree_hash": "3333333333333333333333333333333333333333"
+  },
+  "test_specification": {
+    "test_id": "33333333-3333-4333-8333-333333333203",
+    "framework": "pytest",
+    "command": [
+      "pytest",
+      "-q",
+      "tests"
+    ],
+    "working_directory": ".",
+    "timeout_seconds": 30,
+    "environment": {
+      "PYTHONDONTWRITEBYTECODE": "1"
+    },
+    "expected_exit_code": 0
+  }
+}

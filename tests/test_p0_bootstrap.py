@@ -1,5 +1,7 @@
-"""P0 bootstrap smoke tests verifying config, GeminiClient, and FastAPI health."""
+"""P0 bootstrap smoke tests verifying config, CLI, GeminiClient, and FastAPI health."""
 
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -7,12 +9,16 @@ import pytest
 from fastapi.testclient import TestClient
 from google.genai import errors as genai_errors
 from pydantic import BaseModel
+from typer.testing import CliRunner
 
+import codeforge.services.gemini_client as gemini_client_module
 from codeforge.api import create_app
+from codeforge.cli import app as cli_app
 from codeforge.config import Settings, get_settings
 from codeforge.services.ai_provider import (
     AIConfigurationError,
     AIProvider,
+    AIProviderError,
     AIRateLimitError,
     AIRequestOptions,
     AITimeoutError,
@@ -32,6 +38,14 @@ def test_settings_loads_gemini_env_vars(monkeypatch: pytest.MonkeyPatch) -> None
     assert settings.gemini_api_key is not None
     assert settings.gemini_api_key.get_secret_value() == "test-secret-key"
     assert settings.gemini_model == "gemini-2.5-pro"
+
+
+def test_settings_ignores_blank_env_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GEMINI_MODEL", "")
+    settings = Settings(_env_file=None)
+    assert settings.gemini_api_key is None
+    assert settings.gemini_model == "gemini-3.8-flash"
 
 
 def test_gemini_client_implements_ai_provider_protocol() -> None:
@@ -57,6 +71,7 @@ async def test_gemini_client_structured_output_and_usage_tracking() -> None:
             candidates_token_count=8,
             total_token_count=20,
             cached_content_token_count=2,
+            thoughts_token_count=5,
         ),
     )
     fake_sdk_client = SimpleNamespace(
@@ -64,18 +79,76 @@ async def test_gemini_client_structured_output_and_usage_tracking() -> None:
             models=SimpleNamespace(generate_content=AsyncMock(return_value=fake_response))
         )
     )
-    settings = Settings(_env_file=None, GEMINI_API_KEY="dummy", GEMINI_MODEL="gemini-2.5-flash")
+    settings = Settings(_env_file=None, GEMINI_API_KEY="dummy", GEMINI_MODEL="gemini-3.8-flash")
     client = GeminiClient(settings=settings, client=fake_sdk_client)
 
     res = await client.generate_structured("Analyze bug", _SampleBugReport)
 
     assert res.parsed == _SampleBugReport(summary="Null check missing", severity="high")
-    assert res.model == "gemini-2.5-flash"
+    assert res.model == "gemini-3.8-flash"
     assert res.usage.prompt_tokens == 12
     assert res.usage.completion_tokens == 8
     assert res.usage.total_tokens == 20
     assert res.usage.cached_tokens == 2
+    assert res.usage.thoughts_tokens == 5
     assert client.get_usage_totals().total_tokens == 20
+    assert client.get_usage_totals().thoughts_tokens == 5
+
+
+async def test_gemini_client_records_usage_before_structured_parse_error() -> None:
+    fake_response = SimpleNamespace(
+        text="{not valid json",
+        parsed=None,
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=10,
+            candidates_token_count=5,
+            thoughts_token_count=4,
+            total_token_count=19,
+            cached_content_token_count=0,
+        ),
+    )
+    fake_sdk_client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(generate_content=AsyncMock(return_value=fake_response))
+        )
+    )
+    settings = Settings(_env_file=None, GEMINI_API_KEY="dummy")
+    client = GeminiClient(settings=settings, client=fake_sdk_client)
+
+    with pytest.raises(AIProviderError, match="validation"):
+        await client.generate_structured("Analyze bug", _SampleBugReport)
+
+    totals = client.get_usage_totals()
+    assert totals.prompt_tokens == 10
+    assert totals.completion_tokens == 5
+    assert totals.thoughts_tokens == 4
+    assert totals.total_tokens == 19
+
+
+async def test_gemini_client_generate_text_raises_on_empty_reply() -> None:
+    fake_response = SimpleNamespace(
+        text="   \n",
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=7,
+            candidates_token_count=0,
+            thoughts_token_count=3,
+            total_token_count=10,
+            cached_content_token_count=0,
+        ),
+    )
+    fake_sdk_client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(generate_content=AsyncMock(return_value=fake_response))
+        )
+    )
+    settings = Settings(_env_file=None, GEMINI_API_KEY="dummy")
+    client = GeminiClient(settings=settings, client=fake_sdk_client)
+
+    with pytest.raises(AIProviderError, match="empty response"):
+        await client.generate_text("hello")
+
+    assert client.get_usage_totals().total_tokens == 10
+    assert client.get_usage_totals().thoughts_tokens == 3
 
 
 async def test_gemini_client_retries_and_raises_rate_limit() -> None:
@@ -113,16 +186,62 @@ async def test_gemini_client_timeout_handling() -> None:
         await client.generate_text("hello", options=AIRequestOptions(timeout_sec=0.5))
 
 
-def test_fastapi_health_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gemini_client_has_no_utf8_bom() -> None:
+    raw = Path(gemini_client_module.__file__).read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+
+
+def test_cli_info_subcommand(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     get_settings.cache_clear()
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    app = create_app()
-    with TestClient(app) as http:
-        resp = http.get("/health")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    try:
+        result = CliRunner().invoke(cli_app, ["info"])
+    finally:
+        get_settings.cache_clear()
+
+    assert result.exit_code == 0
+    assert "CodeForge" in result.stdout
+    assert "Gemini Model: gemini-3.8-flash" in result.stdout
+
+
+def test_fastapi_health_endpoint(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     get_settings.cache_clear()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    try:
+        app = create_app()
+        with TestClient(app) as http:
+            resp = http.get("/health")
+    finally:
+        get_settings.cache_clear()
 
     assert resp.status_code == 200
     payload = resp.json()
     assert payload["status"] == "ok"
     assert payload["gemini_configured"] is False
     assert "gemini_model" in payload
+
+
+@pytest.mark.integration
+async def test_live_gemini_structured_call() -> None:
+    if os.environ.get("CODEFORGE_RUN_LIVE_GEMINI") != "1":
+        pytest.skip("Live Gemini test requires CODEFORGE_RUN_LIVE_GEMINI=1 opt-in.")
+
+    get_settings.cache_clear()
+    try:
+        settings = get_settings()
+        if settings.gemini_api_key is None:
+            pytest.skip("GEMINI_API_KEY must be set when CODEFORGE_RUN_LIVE_GEMINI=1.")
+        client = GeminiClient(settings=settings)
+        res = await client.generate_structured(
+            "Return a short bug summary and severity for: division by zero when count is 0.",
+            _SampleBugReport,
+            options=AIRequestOptions(temperature=0.0),
+        )
+    finally:
+        get_settings.cache_clear()
+
+    assert res.parsed is not None
+    assert res.usage.total_tokens > 0

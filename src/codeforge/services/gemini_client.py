@@ -1,4 +1,4 @@
-﻿"""Dedicated Google Gemini AI service built on the official google-genai SDK."""
+"""Dedicated Google Gemini AI service built on the official google-genai SDK."""
 
 import asyncio
 import time
@@ -48,13 +48,17 @@ def _extract_usage(response: Any) -> TokenUsage:
         return TokenUsage()
     prompt_tokens = getattr(meta, "prompt_token_count", None) or 0
     completion_tokens = getattr(meta, "candidates_token_count", None) or 0
-    total_tokens = getattr(meta, "total_token_count", None) or (prompt_tokens + completion_tokens)
+    thoughts_tokens = getattr(meta, "thoughts_token_count", None) or 0
+    total_tokens = getattr(meta, "total_token_count", None) or (
+        prompt_tokens + completion_tokens + thoughts_tokens
+    )
     cached_tokens = getattr(meta, "cached_content_token_count", None) or 0
     return TokenUsage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         cached_tokens=cached_tokens,
+        thoughts_tokens=thoughts_tokens,
     )
 
 
@@ -131,6 +135,8 @@ class GeminiClient:
         text = getattr(raw_response, "text", None) or ""
         usage = _extract_usage(raw_response)
         self._usage_totals = self._usage_totals.add(usage)
+        if not text.strip():
+            raise AIProviderError("Gemini returned an empty response for text output.")
         return AIResponse[None](
             text=text,
             parsed=None,
@@ -155,9 +161,9 @@ class GeminiClient:
             response_schema=response_schema,
         )
         text = getattr(raw_response, "text", None) or ""
-        parsed = self._parse_structured_output(raw_response, text, response_schema)
         usage = _extract_usage(raw_response)
         self._usage_totals = self._usage_totals.add(usage)
+        parsed = self._parse_structured_output(raw_response, text, response_schema)
         return AIResponse[SchemaT](
             text=text,
             parsed=parsed,
@@ -283,5 +289,3 @@ class GeminiClient:
         except httpx.HTTPError as exc:
             logger.warning("gemini_transport_error", error=str(exc))
             raise _TransientGeminiError(exc) from exc
-
-

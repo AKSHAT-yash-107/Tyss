@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0",
+  "fixture_id": "data_pipeline",
+  "task_id": "11111111-1111-4111-8111-111111111101",
+  "title": "Fix incremental watermark boundary and batch idempotency in ETL aggregator",
+  "description": "IncrementalMetricsPipeline drops events sharing the exact previous watermark timestamp, double-counts repeated events across batches, and leaves partial state mutated when a batch fails validation. Fix process_batch so incremental aggregation is atomic, idempotent across repeated runs, and accurate across timezone-normalized date boundaries.",
+  "difficulty": "medium",
+  "bug_category": "incremental-aggregation",
+  "affected_files": [
+    "src/data_pipeline/pipeline.py"
+  ],
+  "editable_files": [
+    "src/data_pipeline/pipeline.py"
+  ],
+  "gold_patch_ref": "oracle/gold.patch",
+  "created_at": "2026-11-29T00:00:00Z",
+  "repository": {
+    "repository_url": "https://github.com/AKSHAT-yash-107/Tyss",
+    "repository_full_name": "codeforge-fixtures/data_pipeline",
+    "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345671",
+    "default_branch": "main",
+    "captured_at": "2026-11-29T00:00:00Z",
+    "tree_hash": "1111111111111111111111111111111111111111"
+  },
+  "test_specification": {
+    "test_id": "11111111-1111-4111-8111-111111111201",
+    "framework": "pytest",
+    "command": [
+      "pytest",
+      "-q",
+      "tests"
+    ],
+    "working_directory": ".",
+    "timeout_seconds": 30,
+    "environment": {
+      "PYTHONDONTWRITEBYTECODE": "1"
+    },
+    "expected_exit_code": 0
+  }
+}
