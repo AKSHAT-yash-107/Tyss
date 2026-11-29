@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+*.egg
+.Python
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Testing & linting
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+junit.xml
+
+# Runtime data & artifacts
+data/
+artifacts/
+workspaces/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Impeccable ephemeral runtime state (keep config.json, design.json, PRODUCT.md, DESIGN.md tracked)
+**/.impeccable/config.local.json
+**/.impeccable/hook.cache.json
+**/.impeccable/hook.pending.json
+**/.impeccable/*.png
+**/.impeccable/review/
+**/.impeccable/questions/
+**/.impeccable/live/
+
+# Taste Skill ephemeral verification caches/profiles
+**/.taste-skill/chrome-*
+**/.taste-skill/gate-hook-missing.txt
+**/.taste-skill/rendered.html

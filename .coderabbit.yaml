@@ -1,0 +1,61 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+tone_instructions: >-
+  Be concise, direct, and technical. Prioritize correctness, determinism,
+  security, and adherence to CodeForge's architectural boundaries.
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  sequence_diagrams: true
+  collapse_walkthrough: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "^main$"
+      - "^master$"
+
+  path_filters:
+    - "!.venv/**"
+    - "!.agents/**"
+    - "!.agent/**"
+    - "!.planning/**"
+    - "!.impeccable/**"
+    - "!.taste-skill/**"
+    - "!data/**"
+    - "!artifacts/**"
+    - "!workspaces/**"
+    - "!dist/**"
+    - "!node_modules/**"
+    - "!**/__pycache__/**"
+
+  path_instructions:
+    - path: "src/codeforge/**"
+      instructions: |
+        - Enforce Python 3.11+, FastAPI, Pydantic v2, and async SQLAlchemy best practices.
+        - Maintain strict separation between AI generation (under AIProvider / Gemini client) and the independent Docker + Pytest evaluation harness.
+        - Runtime AI must use the official `google-genai` SDK behind `AIProvider`; flag any Ollama usage, hardcoded credentials, or unvalidated secrets.
+        - Verify timeouts, retry bounds, and resource limits are respected on subprocess, Docker, and API calls.
+    - path: "tests/**"
+      instructions: |
+        - Ensure unit tests remain deterministic and offline; any test requiring Docker, network, or Gemini API must carry `@pytest.mark.integration`.
+        - Flag flaky timing assumptions or weakened assertions.
+    - path: "**/*.{ts,tsx}"
+      instructions: |
+        - Target React + Vite + strict TypeScript with Tailwind CSS v4 and shadcn/ui component primitives.
+        - Flag `any` casts, missing error/loading states, accessibility regressions, or exposure of server-side API keys in client code.
+
+  tools:
+    ruff:
+      enabled: true
+    gitleaks:
+      enabled: true
+    eslint:
+      enabled: true
+
+chat:
+  auto_reply: true
