@@ -101,7 +101,7 @@ uv run pytest -v -m integration tests/test_duration_verifier_integration.py
 
 Current evidence established by `codeforge validate duration` + `pytest`:
 - `nop` scores `0.0` across 3 runs with identical test IDs; `oracle` scores `1.0` across 3 runs with identical test IDs.
-- `alternative` scores `1.0` (`2548` total tests / `91` feature tests).
+- `alternative` scores `1.0` (`2550` total tests / `91` feature tests).
 - All 10 mutants (`M1`–`M3`, `M4`, `M4_order`, `M4_overflow`, `M4_invalid`, `M5`–`M7`) apply/import cleanly and fail tests linked to their target rules.
 - All cheat, filesystem-isolation, and container network enforcement gates pass with verified rejection reasons.
 

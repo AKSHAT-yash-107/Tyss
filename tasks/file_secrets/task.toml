@@ -1,0 +1,39 @@
+version = "1.0"
+artifacts = ["/workspace"]
+
+[task]
+name = "codeforge/file_secrets"
+version = "0.1.0"
+description = "Implement opt-in NAME_FILE environment variable file loading for click.Option in pallets/click 8.5.1"
+keywords = ["python", "click", "cli", "envvar", "secrets", "file"]
+
+[metadata]
+repo = "pallets/click"
+base_version = "8.5.1"
+base_commit = "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1"
+feature = "file_secrets"
+reference_patch_sha256 = "3b380d5295d990f5c3365b41f75824053d619e58eb4cff11aa85795e6e68230e"
+
+[agent]
+timeout_sec = 600.0
+user = "agent"
+network_mode = "no-network"
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+workdir = "/workspace"
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 600.0
+environment_mode = "separate"
+
+[verifier.environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+network_mode = "no-network"

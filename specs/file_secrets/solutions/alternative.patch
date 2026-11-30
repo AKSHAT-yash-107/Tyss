@@ -1,0 +1,207 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index e4b6b57..794569b 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import codecs
+ import collections.abc as cabc
+ import enum
+ import errno
+@@ -7,6 +8,7 @@ import inspect
+ import os
+ import sys
+ import typing as t
++import weakref
+ from abc import ABC
+ from abc import abstractmethod
+ from collections import abc
+@@ -2976,6 +2978,7 @@ class Option(Parameter):
+ 
+     count: bool
+     allow_from_autoenv: bool
++    allow_file_envvar: bool
+     show_default: bool | str | None
+     show_choices: bool
+     show_envvar: bool
+@@ -2993,6 +2996,7 @@ class Option(Parameter):
+         multiple: bool = False,
+         count: bool = False,
+         allow_from_autoenv: bool = True,
++        allow_file_envvar: bool = False,
+         type: types.ParamType[t.Any] | t.Any | None = None,
+         help: str | None = None,
+         hidden: bool = False,
+@@ -3049,7 +3053,11 @@ class Option(Parameter):
+         if count and self.default is UNSET:
+             self.default = 0
+ 
++        if not isinstance(allow_file_envvar, bool):
++            raise TypeError("'allow_file_envvar' must be a bool.")
++
+         self.allow_from_autoenv = allow_from_autoenv
++        self.allow_file_envvar = allow_file_envvar
+         self.show_default = show_default
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
+@@ -3554,25 +3562,46 @@ class Option(Parameter):
+ 
+     def resolve_envvar_value(self, ctx: Context) -> str | None:
+         """:class:`Option` resolves its environment variable the same way as
+-        :func:`Parameter.resolve_envvar_value`, but it also supports
+-        :attr:`Context.auto_envvar_prefix`. If we could not find an environment from
+-        the :attr:`envvar` property, we fallback on :attr:`Context.auto_envvar_prefix`
+-        to build dynamiccaly the environment variable name using the
+-        :python:`{ctx.auto_envvar_prefix}_{self.name.upper()}` template.
++        :func:`Parameter.resolve_envvar_value`, with optional ``NAME_FILE`` fallback.
+ 
+         :meta private:
+         """
+-        rv = super().resolve_envvar_value(ctx)
++        _ALT_FILE_SOURCES.get(ctx, {}).pop(id(self), None)
+ 
+-        if rv is not None:
+-            return rv
++        explicit: tuple[str, ...] = (
++            (self.envvar,)
++            if isinstance(self.envvar, str)
++            else tuple(self.envvar or ())
++        )
++        for name in explicit:
++            val = os.environ.get(name)
++            if val:
++                return val
+ 
++        auto_name: str | None = None
+         if self.allow_from_autoenv and ctx.auto_envvar_prefix is not None and self.name:
+-            envvar = f"{ctx.auto_envvar_prefix}_{self.name.upper()}"
+-            rv = os.environ.get(envvar)
++            auto_name = f"{ctx.auto_envvar_prefix}_{self.name.upper()}"
++            val = os.environ.get(auto_name)
++            if val:
++                return val
+ 
+-            if rv:
+-                return rv
++        if not self.allow_file_envvar:
++            return None
++
++        ordered_names = list(explicit)
++        if auto_name is not None and auto_name not in explicit:
++            ordered_names.append(auto_name)
++
++        for name in ordered_names:
++            file_var = f"{name}_FILE"
++            target_path = os.environ.get(file_var)
++            if not target_path:
++                continue
++            loaded = _load_envvar_secret_file(self, ctx, file_var, target_path)
++            if loaded is None:
++                return None
++            _ALT_FILE_SOURCES.setdefault(ctx, {})[id(self)] = file_var
++            return loaded
+ 
+         return None
+ 
+@@ -3678,8 +3707,30 @@ class Option(Parameter):
+             value = self.prompt_for_value(ctx)
+             source = ParameterSource.PROMPT
+ 
++        if source is not ParameterSource.ENVIRONMENT:
++            _ALT_FILE_SOURCES.get(ctx, {}).pop(id(self), None)
++
+         return value, source
+ 
++    def type_cast_value(self, ctx: Context, value: t.Any) -> t.Any:
++        file_var = _ALT_FILE_SOURCES.get(ctx, {}).get(id(self))
++        if file_var is None:
++            return super().type_cast_value(ctx, value)
++
++        try:
++            return super().type_cast_value(ctx, value)
++        except BadParameter as exc:
++            if ctx.resilient_parsing:
++                raise
++            raise BadParameter(
++                _("Invalid value from environment variable {envvar!r}.").format(
++                    envvar=file_var
++                ),
++                ctx=exc.ctx or ctx,
++                param=exc.param or self,
++                param_hint=exc.param_hint,
++            ) from None
++
+     def process_value(self, ctx: Context, value: t.Any) -> t.Any:
+         # process_value has to be overridden on Options in order to capture
+         # `value == UNSET` cases before `type_cast_value()` gets called.
+@@ -3695,6 +3746,69 @@ class Option(Parameter):
+         return super().process_value(ctx, value)
+ 
+ 
++_ALT_FILE_SOURCES: weakref.WeakKeyDictionary[Context, dict[int, str]] = (
++    weakref.WeakKeyDictionary()
++)
++
++
++def _load_envvar_secret_file(
++    param: Option, ctx: Context, file_var: str, target_path: str
++) -> str | None:
++    try:
++        fd = os.open(target_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
++        try:
++            chunks: list[bytes] = []
++            while True:
++                chunk = os.read(fd, 65536)
++                if not chunk:
++                    break
++                chunks.append(chunk)
++            payload = b"".join(chunks)
++        finally:
++            os.close(fd)
++    except OSError:
++        if ctx.resilient_parsing:
++            return None
++        raise BadParameter(
++            _("Could not read file for environment variable {envvar!r}.").format(
++                envvar=file_var
++            ),
++            ctx=ctx,
++            param=param,
++        ) from None
++
++    try:
++        decoded = codecs.decode(payload, "utf-8", "strict")
++    except UnicodeDecodeError:
++        if ctx.resilient_parsing:
++            return None
++        raise BadParameter(
++            _("File for environment variable {envvar!r} must be valid UTF-8.").format(
++                envvar=file_var
++            ),
++            ctx=ctx,
++            param=param,
++        ) from None
++
++    stripped = (
++        decoded[:-2]
++        if decoded.endswith("\r\n")
++        else (decoded[:-1] if decoded.endswith("\n") else decoded)
++    )
++    if not stripped:
++        if ctx.resilient_parsing:
++            return None
++        raise BadParameter(
++            _("File for environment variable {envvar!r} must not be empty.").format(
++                envvar=file_var
++            ),
++            ctx=ctx,
++            param=param,
++        ) from None
++
++    return stripped
++
++
+ class Argument(Parameter):
+     """Arguments are positional parameters to a command.  They generally
+     provide fewer features than options but can have infinite ``nargs``

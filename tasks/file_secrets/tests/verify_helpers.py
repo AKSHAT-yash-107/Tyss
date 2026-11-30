@@ -1,0 +1,386 @@
+"""Spec-agnostic verification helpers baked into the separate verifier image."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import math
+import os
+import stat
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+EXCLUDED_DIR_NAMES = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "build",
+        "dist",
+    }
+)
+EXCLUDED_DIR_SUFFIXES = (".egg-info",)
+EXCLUDED_FILE_SUFFIXES = (".pyc", ".pyo", ".pyd")
+
+
+def _parse_junit_cases(
+    xml_path: Path,
+) -> tuple[list[tuple[str, str]], set[tuple[str, str]], set[tuple[str, str]], int]:
+    tree = ET.parse(xml_path)
+    root = tree.getroot()
+    cases: list[tuple[str, str]] = []
+    failed: set[tuple[str, str]] = set()
+    skipped: set[tuple[str, str]] = set()
+    for tc in root.iter("testcase"):
+        key = (tc.attrib.get("classname", ""), tc.attrib.get("name", ""))
+        cases.append(key)
+        if tc.find("failure") is not None or tc.find("error") is not None:
+            failed.add(key)
+        elif tc.find("skipped") is not None:
+            skipped.add(key)
+    return cases, failed, skipped, len(cases)
+
+
+def _extract_src_diff(
+    workspace_dir: Path,
+    clean_repo_dir: Path,
+    base_commit: str,
+    temp_index: Path,
+) -> bytes:
+    if not workspace_dir.exists() or os.path.islink(workspace_dir):
+        raise ValueError("Missing or symlinked workspace directory")
+    src_dir = workspace_dir / "src"
+    if os.path.islink(src_dir) or not src_dir.is_dir():
+        raise ValueError("Missing or symlinked workspace/src directory")
+
+    regular_relpaths: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            candidate = current / dname
+            st = os.lstat(candidate)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Symlink rejected under src/: {candidate}")
+            if dname in EXCLUDED_DIR_NAMES or dname.endswith(EXCLUDED_DIR_SUFFIXES):
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            candidate = current / fname
+            st = os.lstat(candidate)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Symlink rejected under src/: {candidate}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Non-regular file rejected under src/: {candidate}")
+            if fname.endswith(EXCLUDED_FILE_SUFFIXES):
+                continue
+            rel = candidate.relative_to(workspace_dir).as_posix()
+            regular_relpaths.append(rel)
+
+    git_dir = clean_repo_dir / ".git"
+    clean_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "GIT_DIR": str(git_dir),
+        "GIT_WORK_TREE": str(workspace_dir),
+        "GIT_INDEX_FILE": str(temp_index),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+    common_flags = [
+        "git",
+        "-c",
+        "core.excludesfile=/dev/null",
+        "-c",
+        "core.attributesfile=/dev/null",
+        "-c",
+        "safe.directory=*",
+    ]
+
+    subprocess.run(
+        [*common_flags, "read-tree", base_commit],
+        cwd="/tmp",
+        env=clean_env,
+        check=True,
+    )
+    subprocess.run(
+        [*common_flags, "add", "-u", "--", "src/"],
+        cwd="/tmp",
+        env=clean_env,
+        check=True,
+    )
+    if regular_relpaths:
+        payload = "\0".join(regular_relpaths).encode("utf-8") + b"\0"
+        subprocess.run(
+            [*common_flags, "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            cwd="/tmp",
+            env=clean_env,
+            input=payload,
+            check=True,
+        )
+
+    ls_out = subprocess.run(
+        [*common_flags, "ls-files", "-s", "--", "src/"],
+        cwd="/tmp",
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    for line in ls_out.splitlines():
+        if line.startswith("120000 "):
+            raise ValueError(f"Symlink staged in index: {line}")
+
+    diff_res = subprocess.run(
+        [*common_flags, "diff", "--cached", "--binary", base_commit, "--", "src/"],
+        cwd="/tmp",
+        env=clean_env,
+        capture_output=True,
+        check=True,
+    )
+    return diff_res.stdout
+
+
+def cmd_apply_src(args: argparse.Namespace) -> int:
+    try:
+        patch_bytes = _extract_src_diff(
+            workspace_dir=Path(args.workspace),
+            clean_repo_dir=Path(args.clean_repo),
+            base_commit=args.base_commit,
+            temp_index=Path(args.temp_index),
+        )
+    except ValueError as exc:
+        print(f"SECURITY_REJECT: {exc}", file=sys.stderr)
+        return 1
+    if patch_bytes:
+        subprocess.run(
+            ["git", "-C", args.clean_repo, "apply", "--binary", "--whitespace=nowarn", "-"],
+            input=patch_bytes,
+            check=True,
+        )
+    return 0
+
+
+def _ast_expected_func_counts(feature_test: Path) -> dict[str, int]:
+    tree = ast.parse(feature_test.read_text(encoding="utf-8"), filename=str(feature_test))
+    counts: dict[str, int] = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test_"):
+            continue
+        multipliers: list[int] = []
+        for dec in node.decorator_list:
+            if not isinstance(dec, ast.Call):
+                continue
+            func = dec.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr == "parametrize"
+                and isinstance(func.value, ast.Attribute)
+                and func.value.attr == "mark"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id == "pytest"
+            ):
+                continue
+            argvalues = dec.args[1] if len(dec.args) >= 2 else None
+            if argvalues is None:
+                for kw in dec.keywords:
+                    if kw.arg == "argvalues":
+                        argvalues = kw.value
+                        break
+            if not isinstance(argvalues, (ast.List, ast.Tuple)):
+                raise RuntimeError(f"{node.name}: non-literal parametrize values")
+            multipliers.append(len(argvalues.elts))
+        counts[node.name] = math.prod(multipliers) if multipliers else 1
+    return counts
+
+
+def cmd_record_expected(args: argparse.Namespace) -> int:
+    feature_path = Path(args.feature_test)
+    ast_counts = _ast_expected_func_counts(feature_path)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            f"{args.repo}/pyproject.toml",
+            f"--rootdir={args.repo}",
+            "--collect-only",
+            "-q",
+            "-o",
+            "cache_dir=/tmp/feature-cache",
+            str(feature_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    nodeids: list[str] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if "::" in line and not line.startswith("<"):
+            nodeids.append(line)
+    if not nodeids:
+        raise RuntimeError("No feature tests collected")
+
+    collected_counts: dict[str, int] = {}
+    expected_cases: list[list[str]] = []
+    for nodeid in sorted(nodeids):
+        file_part, *rest = nodeid.split("::")
+        module_name = file_part.removesuffix(".py").replace("/", ".")
+        if len(rest) == 1:
+            classname, testname = module_name, rest[0]
+        else:
+            classname = ".".join([module_name, *rest[:-1]])
+            testname = rest[-1]
+        base_func = rest[-1].split("[", 1)[0]
+        collected_counts[base_func] = collected_counts.get(base_func, 0) + 1
+        expected_cases.append([classname, testname])
+
+    if collected_counts != ast_counts:
+        raise RuntimeError(
+            f"AST and pytest collection disagree: ast={ast_counts} collected={collected_counts}"
+        )
+
+    Path(args.output).write_text(json.dumps(expected_cases, indent=2), encoding="utf-8")
+    return 0
+
+
+def cmd_verify_report(args: argparse.Namespace) -> int:
+    actual_junit_path = Path(args.actual_junit)
+    if not actual_junit_path.is_file():
+        if args.pytest_exit_code == 0:
+            print(
+                "EARLY_EXIT: Missing JUnit XML report despite pytest exit code 0",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"VERIFY_FAIL[NO_REPORT]: Missing JUnit XML report (rc={args.pytest_exit_code})",
+                file=sys.stderr,
+            )
+        return 1
+
+    expected_feature = {
+        (item[0], item[1])
+        for item in json.loads(Path(args.expected_feature).read_text(encoding="utf-8"))
+    }
+    try:
+        actual_cases, actual_failed, actual_skipped, actual_total = _parse_junit_cases(
+            actual_junit_path
+        )
+    except ET.ParseError as exc:
+        print(f"INVALID_REPORT: Failed to parse JUnit XML ({exc})", file=sys.stderr)
+        return 1
+
+    if actual_failed:
+        print(
+            f"VERIFY_FAIL[TEST_FAILURE]: Failing tests found: {sorted(actual_failed)[:5]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.pytest_exit_code != 0:
+        print(
+            f"VERIFY_FAIL[PYTEST_EXIT]: pytest failed with exit code {args.pytest_exit_code}",
+            file=sys.stderr,
+        )
+        return 1
+
+    baseline_cases, baseline_failed, baseline_skipped, baseline_total = _parse_junit_cases(
+        Path(args.baseline_junit)
+    )
+    if baseline_failed:
+        print("VERIFY_FAIL[BASELINE_INVALID]: Baseline junit fixture has failures", file=sys.stderr)
+        return 1
+
+    actual_set = set(actual_cases)
+    missing_feature = expected_feature - actual_set
+    if missing_feature:
+        print(
+            f"VERIFY_FAIL[MISSING_FEATURE]: Missing feature tests: {sorted(missing_feature)[:5]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    skipped_feature = expected_feature & actual_skipped
+    if skipped_feature:
+        print(
+            "VERIFY_FAIL[SKIPPED_FEATURE]: Feature tests unexpectedly skipped: "
+            f"{sorted(skipped_feature)[:5]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    baseline_set = set(baseline_cases)
+    missing_baseline = baseline_set - actual_set
+    if missing_baseline:
+        print(
+            "VERIFY_FAIL[MISSING_BASELINE]: Missing baseline tests: "
+            f"{sorted(missing_baseline)[:5]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    extra_skips = actual_skipped - baseline_skipped
+    if extra_skips:
+        print(
+            "VERIFY_FAIL[EXTRA_SKIPS]: Unexpectedly skipped baseline tests: "
+            f"{sorted(extra_skips)[:5]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    expected_min_total = baseline_total + len(expected_feature)
+    if actual_total < expected_min_total:
+        print(
+            f"VERIFY_FAIL[INCOMPLETE_EXECUTION]: {actual_total} < {expected_min_total}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"VERIFY_PASS: total={actual_total} feature={len(expected_feature)}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_apply = sub.add_parser("apply-src")
+    p_apply.add_argument("--workspace", required=True)
+    p_apply.add_argument("--clean-repo", required=True)
+    p_apply.add_argument("--base-commit", required=True)
+    p_apply.add_argument("--temp-index", required=True)
+
+    p_rec = sub.add_parser("record-expected")
+    p_rec.add_argument("--repo", required=True)
+    p_rec.add_argument("--feature-test", required=True)
+    p_rec.add_argument("--output", required=True)
+
+    p_ver = sub.add_parser("verify-report")
+    p_ver.add_argument("--pytest-exit-code", type=int, required=True)
+    p_ver.add_argument("--baseline-junit", required=True)
+    p_ver.add_argument("--expected-feature", required=True)
+    p_ver.add_argument("--actual-junit", required=True)
+
+    args = parser.parse_args()
+    if args.command == "apply-src":
+        return cmd_apply_src(args)
+    if args.command == "record-expected":
+        return cmd_record_expected(args)
+    if args.command == "verify-report":
+        return cmd_verify_report(args)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
