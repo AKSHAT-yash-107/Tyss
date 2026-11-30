@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from codeforge import __version__
-from codeforge.factory import (
+from codeforge.factory.builder import build_task
+from codeforge.factory.spec_validator import (
     analyze_feature_tests,
-    build_task,
     load_task_spec,
     validate_task_spec,
 )

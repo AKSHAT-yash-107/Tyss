@@ -327,13 +327,133 @@ class ValidationResult(BaseModel):
         return self
 
 
+def _validate_click_source_path(value: str) -> str:
+    cleaned = _validate_relative_path(value, allow_dot=False)
+    if "\\" in cleaned or not cleaned.startswith("src/click/") or not cleaned.endswith(".py"):
+        raise ValueError(f"Source edit path {value!r} must be a POSIX path under 'src/click/*.py'.")
+    return cleaned
+
+
+ClickSourcePathStr = Annotated[str, AfterValidator(_validate_click_source_path)]
+
+
+class SourceEditBlock(BaseModel):
+    """Exact single-occurrence search/replace edit within an existing src/click/*.py file."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    path: ClickSourcePathStr
+    search: NonEmptyStr
+    replace: str
+
+
+class DraftMutantSpec(BaseModel):
+    """Model-proposed mutant defined as exact search/replace edits on base Click files."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mutant_id: IdentifierStr
+    rule_id: IdentifierStr
+    description: NonEmptyStr
+    edits: list[SourceEditBlock] = Field(min_length=1)
+
+
+class DraftSpecPayload(BaseModel):
+    """Structured initial AI draft containing only rules, intro, edits, tests, and mutants."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    title: NonEmptyStr
+    intro: NonEmptyStr
+    rules: list[Rule] = Field(min_length=1)
+    source_edits: list[SourceEditBlock] = Field(min_length=1)
+    alternative_edits: list[SourceEditBlock] = Field(default_factory=list)
+    feature_test_code: NonEmptyStr
+    mutants: list[DraftMutantSpec] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_rule_links(self) -> DraftSpecPayload:
+        rule_ids = [r.rule_id for r in self.rules]
+        if len(set(rule_ids)) != len(rule_ids):
+            raise ValueError("Rule IDs within DraftSpecPayload must be unique.")
+        orders = sorted(r.order for r in self.rules)
+        if orders != list(range(1, len(self.rules) + 1)):
+            raise ValueError("Rule orders must be contiguous starting at 1.")
+        mutant_ids = [m.mutant_id for m in self.mutants]
+        if len(set(mutant_ids)) != len(mutant_ids):
+            raise ValueError("Mutant IDs within DraftSpecPayload must be unique.")
+        known = set(rule_ids)
+        for mutant in self.mutants:
+            if mutant.rule_id not in known:
+                raise ValueError(
+                    f"Mutant {mutant.mutant_id!r} references unknown rule {mutant.rule_id!r}."
+                )
+        return self
+
+
+class DraftRepairPayload(BaseModel):
+    """Structured AI repair containing ONLY patch edits; rules and tests are frozen."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_edits: list[SourceEditBlock] = Field(min_length=1)
+    alternative_edits: list[SourceEditBlock] = Field(default_factory=list)
+    mutants: list[DraftMutantSpec] = Field(min_length=1)
+
+
+class DraftAttemptRecord(BaseModel):
+    """Redacted telemetry and rejection reasons for one AI draft/repair attempt."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    attempt: int = Field(ge=0)
+    kind: Literal["initial", "repair"]
+    model: str
+    provider: str
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    raw_reply_path: str
+    passed: bool
+    rejection_reasons: list[str] = Field(default_factory=list)
+
+
+class DraftReport(BaseModel):
+    """Persistent redacted audit record written to specs/<id>/draft_report.json."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    draft_id: str
+    area: str
+    spec_status: Literal["draft"] = "draft"
+    outcome: Literal["draft_ready", "rejected"]
+    provider: str
+    model: str
+    temperature: float = 0.0
+    max_output_tokens_per_call: int = Field(gt=0)
+    max_total_tokens: int = Field(gt=0)
+    docker_timeout_sec: float = Field(gt=0)
+    total_tokens_used: int = Field(default=0, ge=0)
+    frozen_rules_sha256: str | None = None
+    frozen_tests_sha256: str | None = None
+    rejection_reasons: list[str] = Field(default_factory=list)
+    attempts: list[DraftAttemptRecord] = Field(default_factory=list)
+
+
 __all__ = [
     "BenchmarkTask",
+    "ClickSourcePathStr",
+    "DraftAttemptRecord",
+    "DraftMutantSpec",
+    "DraftRepairPayload",
+    "DraftReport",
+    "DraftSpecPayload",
     "EvaluationResult",
     "MAX_TEST_TIMEOUT_SECONDS",
     "Mutant",
     "RepositorySnapshot",
     "Rule",
+    "SourceEditBlock",
     "TaskContainerConfig",
     "TaskSpec",
     "TestSpecification",

@@ -1,0 +1,492 @@
+"""Offline unit tests for Phase 4.3 `codeforge draft <id> --area <area>`."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tomllib
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from codeforge.cli import app as cli_app
+from codeforge.factory import (
+    DockerDraftCheckResult,
+    apply_search_replace_blocks,
+    draft_task,
+    load_task_spec,
+    select_relevant_click_sources,
+    validate_draft_area,
+    validate_draft_id,
+    verify_draft_in_docker,
+)
+from codeforge.sandbox import validate_all_tasks
+from codeforge.schemas import DraftRepairPayload, DraftSpecPayload, Rule, SourceEditBlock
+from codeforge.services.ai_provider import (
+    AIProviderError,
+    AIRequestOptions,
+    AIResponse,
+    TokenUsage,
+)
+
+
+def _setup_base_click_tree(root: Path) -> Path:
+    base = root / "click_src"
+    pkg = base / "src" / "click"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(
+        "from .core import Command as Command\nfrom .types import STRING as STRING\n",
+        encoding="utf-8",
+    )
+    (pkg / "types.py").write_text(
+        "# Click types module\n"
+        + "\n".join(f"CONST_{i} = {i}" for i in range(20))
+        + "\n\nclass ParamType:\n    name = 'param'\n",
+        encoding="utf-8",
+    )
+    (pkg / "formatting.py").write_text(
+        "# Formatting helpers\ndef wrap_text(t: str) -> str:\n    return t\n",
+        encoding="utf-8",
+    )
+    (pkg / "core.py").write_text(
+        "# Core module\nclass Option:\n    allow = False\n",
+        encoding="utf-8",
+    )
+    return base
+
+
+class _FakeAIProvider:
+    provider_name = "fake-gemini"
+    default_model = "fake-gemini-model"
+
+    def __init__(self, handler: Callable[[int, str, type[Any], AIRequestOptions], Any]) -> None:
+        self._handler = handler
+        self.calls: list[tuple[str, type[Any], AIRequestOptions]] = []
+        self._usage = TokenUsage()
+
+    async def generate_text(
+        self, prompt: str, *, options: AIRequestOptions | None = None
+    ) -> AIResponse[None]:
+        raise NotImplementedError
+
+    async def generate_structured(
+        self,
+        prompt: str,
+        response_schema: type[Any],
+        *,
+        options: AIRequestOptions | None = None,
+    ) -> AIResponse[Any]:
+        opts = options or AIRequestOptions()
+        idx = len(self.calls)
+        self.calls.append((prompt, response_schema, opts))
+        res = self._handler(idx, prompt, response_schema, opts)
+        if isinstance(res, Exception):
+            raise res
+        parsed, raw_text, usage = res
+        self._usage = self._usage.add(usage)
+        return AIResponse(
+            text=raw_text,
+            parsed=parsed,
+            model=opts.model or self.default_model,
+            provider=self.provider_name,
+            usage=usage,
+            latency_ms=1.0,
+        )
+
+    def get_usage_totals(self) -> TokenUsage:
+        return self._usage.model_copy()
+
+
+def _valid_initial_payload() -> DraftSpecPayload:
+    return DraftSpecPayload(
+        title='Add feature "X"\n[container]\nmalicious = true',
+        intro="Implement custom ParamType.\nSupports trimming.",
+        rules=[
+            Rule(rule_id="R1", order=1, title="Export helper", details=['Handle "quotes"']),
+        ],
+        source_edits=[
+            SourceEditBlock(
+                path="src/click/types.py",
+                search="class ParamType:\n    name = 'param'",
+                replace="class ParamType:\n    name = 'param'\n    extra = True",
+            )
+        ],
+        alternative_edits=[
+            SourceEditBlock(
+                path="src/click/types.py",
+                search="class ParamType:\n    name = 'param'",
+                replace="class ParamType:\n    name = 'param'\n    extra = bool(1)",
+            )
+        ],
+        feature_test_code=(
+            "def rule(*rule_ids):\n"
+            "    def _d(fn):\n"
+            "        fn._rule_ids = rule_ids\n"
+            "        return fn\n"
+            "    return _d\n\n"
+            '@rule("R1")\n'
+            "def test_extra_attr():\n"
+            "    assert True is True\n"
+        ),
+        mutants=[
+            {
+                "mutant_id": "M1",
+                "rule_id": "R1",
+                "description": "Omit extra attribute",
+                "edits": [
+                    {
+                        "path": "src/click/types.py",
+                        "search": "class ParamType:\n    name = 'param'",
+                        "replace": "class ParamType:\n    name = 'param'\n    extra = False",
+                    }
+                ],
+            }
+        ],
+    )
+
+
+def test_draft_success_writes_fixed_escaped_lf_files_and_skips_validate_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEMO_API_KEY", "secret-val-99999")
+    click_dir = _setup_base_click_tree(tmp_path)
+    specs_dir = tmp_path / "specs"
+    specs_dir.mkdir()
+
+    def _handler(idx: int, prompt: str, schema: type[Any], opts: AIRequestOptions):
+        assert idx == 0
+        assert schema is DraftSpecPayload
+        assert opts.temperature == 0.0
+        assert opts.max_output_tokens == 4096
+        # Relevant source selection: types.py sent, formatting.py excluded by budget/relevance
+        assert "src/click/types.py" in prompt
+        payload = _valid_initial_payload()
+        raw_text = f"raw secret-val-99999 home={Path.home()} " + payload.model_dump_json()
+        return (
+            payload,
+            raw_text,
+            TokenUsage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+        )
+
+    provider = _FakeAIProvider(_handler)
+    docker_calls: list[dict[str, Any]] = []
+
+    def _fake_docker(**kwargs: Any) -> DockerDraftCheckResult:
+        docker_calls.append(kwargs)
+        assert (tmp_path / "data" / "draft_tmp").exists()
+        assert not (tmp_path / "tasks" / "my_feat").exists()
+        return DockerDraftCheckResult(
+            passed=True, nop_passed_tests=[], test_broken=False, reasons=[], logs="OK"
+        )
+
+    report, report_path = draft_task(
+        "my_feat",
+        area="types param",
+        provider=provider,
+        root=tmp_path,
+        max_output_tokens_per_call=4096,
+        max_total_tokens=1000,
+        docker_timeout_sec=90.0,
+        click_source_dir=click_dir,
+        docker_verifier=_fake_docker,
+    )
+
+    assert report.outcome == "draft_ready"
+    assert report.spec_status == "draft"
+    assert report.temperature == 0.0
+    assert report.total_tokens_used == 150
+    assert len(docker_calls) == 1
+    # Temp folder under data/ cleaned up, tasks/my_feat never created
+    assert not (tmp_path / "data" / "draft_tmp").exists() or not list(
+        (tmp_path / "data" / "draft_tmp").iterdir()
+    )
+    assert not (tmp_path / "tasks" / "my_feat").exists()
+
+    spec_dir = tmp_path / "specs" / "my_feat"
+    loaded = load_task_spec(spec_dir)
+    assert loaded.status == "draft"
+    assert loaded.feature_test_path == "tests/test_my_feat.py"
+    assert loaded.feature_test_dest == "tests/test_my_feat.py"
+    assert loaded.container.verifier_network_mode == "no-network"
+    assert loaded.container.agent_network_mode == "no-network"
+    assert loaded.container.agent_allowed_hosts == []
+    assert loaded.alternative_author and "non-independent" in loaded.alternative_author
+
+    # Escaping prevented TOML injection
+    raw_toml = tomllib.loads((spec_dir / "spec.toml").read_text(encoding="utf-8"))
+    assert "malicious" not in raw_toml["container"]
+
+    # All files use LF without BOM
+    for f in spec_dir.rglob("*"):
+        if f.is_file():
+            raw = f.read_bytes()
+            assert not raw.startswith(b"\xef\xbb\xbf")
+            assert b"\r" not in raw
+
+    # Redacted raw reply and report
+    raw_reply = (spec_dir / "raw_replies" / "attempt_0.json").read_text(encoding="utf-8")
+    assert "secret-val-99999" not in raw_reply
+    assert str(Path.home()) not in raw_reply
+    assert "<REDACTED>" in raw_reply
+    assert report_path.is_file()
+
+    # validate --all skips draft specs (0 accepted specs -> error exit)
+    monkeypatch.setattr("codeforge.sandbox.validator.collect_tool_versions", lambda: {"py": "3.13"})
+    summary, _ = validate_all_tasks(root=tmp_path, output_dir=tmp_path / "batch_check", repeat=1)
+    assert summary.skipped_drafts == ["my_feat"]
+    assert summary.overall_status == "error"
+
+
+def test_draft_id_area_overwrite_and_search_replace_guards(tmp_path: Path) -> None:
+    click_dir = _setup_base_click_tree(tmp_path)
+    base_files = {
+        "src/click/types.py": (click_dir / "src" / "click" / "types.py").read_text("utf-8"),
+    }
+
+    for bad_id in ("../evil", "a/b", "Upper", "all", "x", "bad id"):
+        with pytest.raises(ValueError):
+            validate_draft_id(bad_id)
+
+    for bad_area in ("", "bad;rm", "a\nb", "a" * 81, "a/b"):
+        with pytest.raises(ValueError):
+            validate_draft_area(bad_area)
+
+    # Path outside src/click/*.py rejected at schema level
+    with pytest.raises(ValidationError):
+        SourceEditBlock(path="src/other/foo.py", search="a", replace="b")
+    with pytest.raises(ValidationError):
+        SourceEditBlock(path="src/click/../evil.py", search="a", replace="b")
+
+    # Non-existent file under src/click/*.py rejected
+    with pytest.raises(ValueError, match="does not exist"):
+        apply_search_replace_blocks(
+            base_files,
+            [SourceEditBlock(path="src/click/missing.py", search="x", replace="y")],
+        )
+
+    # Whole-file rewrite rejected
+    with pytest.raises(ValueError, match="Whole-file rewrite"):
+        apply_search_replace_blocks(
+            base_files,
+            [
+                SourceEditBlock(
+                    path="src/click/types.py",
+                    search=base_files["src/click/types.py"],
+                    replace="replaced",
+                )
+            ],
+        )
+
+    # Non-unique search match rejected (0 and >1)
+    with pytest.raises(ValueError, match="matched 0 times"):
+        apply_search_replace_blocks(
+            base_files,
+            [SourceEditBlock(path="src/click/types.py", search="NOT_PRESENT", replace="x")],
+        )
+    with pytest.raises(ValueError, match="matched 20 times"):
+        apply_search_replace_blocks(
+            base_files,
+            [SourceEditBlock(path="src/click/types.py", search="CONST_", replace="X_")],
+        )
+
+    # Existing specs/<id>/ is never overwritten
+    existing = tmp_path / "specs" / "taken_id"
+    existing.mkdir(parents=True)
+    provider = _FakeAIProvider(lambda *a: _valid_initial_payload())
+    with pytest.raises(FileExistsError):
+        draft_task(
+            "taken_id",
+            area="types",
+            provider=provider,
+            root=tmp_path,
+            click_source_dir=click_dir,
+        )
+    assert provider.calls == []
+
+
+def test_draft_repair_freezes_rules_and_tests_and_stops_at_max_3(tmp_path: Path) -> None:
+    click_dir = _setup_base_click_tree(tmp_path)
+
+    def _always_bad_patch_handler(idx: int, prompt: str, schema: type[Any], opts: AIRequestOptions):
+        del prompt, opts
+        if idx == 0:
+            assert schema is DraftSpecPayload
+            return (
+                _valid_initial_payload(),
+                "init",
+                TokenUsage(total_tokens=10),
+            )
+        assert schema is DraftRepairPayload
+        # Notice DraftRepairPayload strictly forbids rules or feature_test_code
+        assert "rules" not in schema.model_fields
+        assert "feature_test_code" not in schema.model_fields
+        return (
+            DraftRepairPayload(
+                source_edits=_valid_initial_payload().source_edits,
+                alternative_edits=[],
+                mutants=_valid_initial_payload().mutants,
+            ),
+            f"repair-{idx}",
+            TokenUsage(total_tokens=10),
+        )
+
+    provider = _FakeAIProvider(_always_bad_patch_handler)
+    report, report_path = draft_task(
+        "repair_cap",
+        area="types",
+        provider=provider,
+        root=tmp_path,
+        max_repairs=3,
+        click_source_dir=click_dir,
+        docker_verifier=lambda **k: DockerDraftCheckResult(
+            passed=False,
+            nop_passed_tests=[],
+            test_broken=False,
+            reasons=["Mutant M1 survived"],
+            logs="log",
+        ),
+    )
+
+    assert report.outcome == "rejected"
+    assert len(provider.calls) == 4  # 1 initial + 3 repairs max
+    assert len(report.attempts) == 4
+    assert report_path.is_file()
+    # Rejected draft leaves NO broken .py files in specs/<id>/tests/
+    assert not (tmp_path / "specs" / "repair_cap" / "tests").exists()
+    # Yet load_task_spec sees status="draft" and validate_all_tasks skips it cleanly
+    assert load_task_spec(tmp_path / "specs" / "repair_cap").status == "draft"
+
+
+def test_draft_rejects_nop_passing_feature_test_immediately(tmp_path: Path) -> None:
+    click_dir = _setup_base_click_tree(tmp_path)
+    provider = _FakeAIProvider(
+        lambda idx, p, s, o: (_valid_initial_payload(), "init", TokenUsage(total_tokens=10))
+    )
+
+    report, _ = draft_task(
+        "nop_fail",
+        area="types",
+        provider=provider,
+        root=tmp_path,
+        max_repairs=3,
+        click_source_dir=click_dir,
+        docker_verifier=lambda **k: DockerDraftCheckResult(
+            passed=False,
+            nop_passed_tests=["tests.test_nop_fail::test_extra_attr"],
+            test_broken=True,
+            reasons=[
+                "nop check failed: 1 feature test(s) already pass at base commit: "
+                "['tests.test_nop_fail::test_extra_attr']"
+            ],
+            logs="nop passed unexpectedly",
+        ),
+    )
+
+    assert report.outcome == "rejected"
+    # Test is wrong -> stops immediately without running repair attempts
+    assert len(provider.calls) == 1
+    assert any("already pass at base commit" in r for r in report.rejection_reasons)
+
+
+def test_draft_token_budget_limit_and_cli_with_fake_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    click_dir = _setup_base_click_tree(tmp_path)
+    (tmp_path / "data").mkdir()
+    # Pre-populate data/click_base so CLI invocation doesn't need Docker to read base sources
+    import shutil
+
+    shutil.copytree(click_dir / "src", tmp_path / "data" / "click_base" / "src")
+
+    fake = _FakeAIProvider(
+        lambda idx, p, s, o: (
+            _valid_initial_payload(),
+            "init",
+            TokenUsage(prompt_tokens=600, completion_tokens=50, total_tokens=650),
+        )
+    )
+    monkeypatch.setattr("codeforge.cli.GeminiClient", lambda settings=None: fake)
+
+    res = CliRunner().invoke(
+        cli_app,
+        [
+            "draft",
+            "budget_hit",
+            "--area",
+            "types",
+            "--root",
+            str(tmp_path),
+            "--max-total-tokens",
+            "600",
+        ],
+    )
+    assert res.exit_code == 1
+    report = json.loads(
+        (tmp_path / "specs" / "budget_hit" / "draft_report.json").read_text(encoding="utf-8")
+    )
+    assert report["outcome"] == "rejected"
+    assert any("Total token budget exceeded" in r for r in report["rejection_reasons"])
+
+    # Verify AIProviderError is recorded safely without crashing
+    err_provider = _FakeAIProvider(lambda *a: AIProviderError("rate limited"))
+    rep_err, _ = draft_task(
+        "err_draft",
+        area="types",
+        provider=err_provider,
+        root=tmp_path,
+        click_source_dir=click_dir,
+    )
+    assert rep_err.outcome == "rejected"
+    assert any("AI initial generation failed" in r for r in rep_err.rejection_reasons)
+
+
+def test_select_relevant_click_sources_and_docker_nop_enforcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    click_dir = _setup_base_click_tree(tmp_path)
+    base_files = {
+        p.relative_to(click_dir).as_posix(): p.read_text(encoding="utf-8")
+        for p in (click_dir / "src" / "click").rglob("*.py")
+    }
+    selected = select_relevant_click_sources(base_files, "formatting", max_chars=200)
+    assert "src/click/formatting.py" in selected
+    assert "src/click/types.py" not in selected
+
+    # Verify verify_draft_in_docker invokes --network=none, explicit timeout, and catches nop pass
+    captured_cmds: list[list[str]] = []
+
+    def _fake_subproc(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        captured_cmds.append(cmd)
+        assert "--network=none" in cmd
+        assert kwargs.get("timeout") == 42.0
+        junit = (
+            '<?xml version="1.0"?>'
+            '<testsuite><testcase classname="tests.test_x" name="test_passes"/></testsuite>'
+        )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f"__NOP_RC__=0\n__NOP_XML__\n{junit}\n__NOP_LOG__\nok\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_subproc)
+    dres = verify_draft_in_docker(
+        tmp_work_dir=tmp_path / "data" / "draft_tmp" / "x",
+        feature_test_rel="tests/test_x.py",
+        feature_test_code="def test_passes():\n    assert True\n",
+        ref_patch_text="",
+        alt_patch_text=None,
+        mutant_patches=[],
+        rule_to_tests={"R1": ["test_passes"]},
+        expected_feature_count=1,
+        timeout_sec=42.0,
+    )
+    assert not dres.passed
+    assert dres.test_broken
+    assert dres.nop_passed_tests == ["tests.test_x::test_passes"]
+    assert captured_cmds

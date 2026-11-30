@@ -8,8 +8,15 @@ from rich.console import Console
 
 from codeforge import __version__
 from codeforge.config import get_settings
-from codeforge.factory import build_task
+from codeforge.factory import build_task, draft_task
+from codeforge.factory.drafter import (
+    DEFAULT_DOCKER_TIMEOUT_SEC,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_REPAIRS,
+    DEFAULT_MAX_TOTAL_TOKENS,
+)
 from codeforge.sandbox import redact_text, validate_all_tasks, validate_task
+from codeforge.services.gemini_client import GeminiClient
 
 app = typer.Typer(name="codeforge", help="CodeForge AI Coding Task Factory CLI")
 console = Console()
@@ -159,6 +166,69 @@ def validate_cmd(
             console.print(f"[red]Errored gates:[/red] {', '.join(report.errored_gates)}")
         exit_code = 2 if report.overall_status == "error" else 1
         raise typer.Exit(code=exit_code)
+
+
+@app.command("draft")
+def draft_cmd(
+    draft_id: Annotated[str, typer.Argument(help="New task draft ID under specs/<id>.")],
+    area: Annotated[
+        str,
+        typer.Option("--area", help="Click feature area focus (1..80 chars [A-Za-z0-9 _-])."),
+    ],
+    root: Annotated[
+        Path,
+        typer.Option("--root", help="Project root directory."),
+    ] = Path("."),
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override Gemini model name."),
+    ] = None,
+    max_repairs: Annotated[
+        int,
+        typer.Option("--max-repairs", min=0, max=3, help="Maximum repair attempts (0..3)."),
+    ] = DEFAULT_MAX_REPAIRS,
+    max_output_tokens: Annotated[
+        int,
+        typer.Option("--max-output-tokens", min=256, help="Max output tokens per AI call."),
+    ] = DEFAULT_MAX_OUTPUT_TOKENS,
+    max_total_tokens: Annotated[
+        int,
+        typer.Option("--max-total-tokens", min=512, help="Max total tokens per draft."),
+    ] = DEFAULT_MAX_TOTAL_TOKENS,
+    docker_timeout_sec: Annotated[
+        float,
+        typer.Option("--docker-timeout", min=1.0, help="Timeout per Docker validation step (s)."),
+    ] = DEFAULT_DOCKER_TIMEOUT_SEC,
+) -> None:
+    """Draft a new Click feature task under specs/<id>/ as status='draft'."""
+    settings = get_settings()
+    client = GeminiClient(settings=settings)
+    try:
+        report, report_path = draft_task(
+            draft_id,
+            area=area,
+            provider=client,
+            root=root,
+            model=model,
+            max_repairs=max_repairs,
+            max_output_tokens_per_call=max_output_tokens,
+            max_total_tokens=max_total_tokens,
+            docker_timeout_sec=docker_timeout_sec,
+        )
+    except (ValueError, FileExistsError, RuntimeError) as exc:
+        err_safe = redact_text(str(exc), project_root=root)
+        console.print(f"[red]Draft aborted:[/red] {err_safe}")
+        raise typer.Exit(code=2) from exc
+
+    display_path = redact_text(str(report_path), project_root=root)
+    console.print(
+        f"Draft {report.draft_id}: outcome={report.outcome} status={report.spec_status} "
+        f"model={report.model} tokens={report.total_tokens_used} -> {display_path}"
+    )
+    if report.outcome != "draft_ready":
+        for reason in report.rejection_reasons:
+            console.print(f"  [red]Rejected:[/red] {reason}")
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":
