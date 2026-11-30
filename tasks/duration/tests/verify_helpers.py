@@ -234,14 +234,8 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
     collected_counts: dict[str, int] = {}
     expected_cases: list[list[str]] = []
     for nodeid in sorted(nodeids):
-        file_part, *rest = nodeid.split("::")
-        module_name = file_part.removesuffix(".py").replace("/", ".")
-        if len(rest) == 1:
-            classname, testname = module_name, rest[0]
-        else:
-            classname = ".".join([module_name, *rest[:-1]])
-            testname = rest[-1]
-        base_func = rest[-1].split("[", 1)[0]
+        classname, testname = _nodeid_to_key(nodeid)
+        base_func = testname.split("[", 1)[0]
         collected_counts[base_func] = collected_counts.get(base_func, 0) + 1
         expected_cases.append([classname, testname])
 
@@ -251,6 +245,146 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
         )
 
     Path(args.output).write_text(json.dumps(expected_cases, indent=2), encoding="utf-8")
+    return 0
+
+
+def _nodeid_to_key(nodeid: str) -> tuple[str, str]:
+    file_part, test_part = nodeid.split("::", 1)
+    module_name = file_part.removesuffix(".py").replace("/", ".")
+    bracket_idx = test_part.find("[")
+    prefix = test_part if bracket_idx == -1 else test_part[:bracket_idx]
+    suffix = "" if bracket_idx == -1 else test_part[bracket_idx:]
+    if "::" in prefix:
+        cls_parts = prefix.split("::")
+        classname = ".".join([module_name, *cls_parts[:-1]])
+        testname = cls_parts[-1] + suffix
+    else:
+        classname = module_name
+        testname = test_part
+    return classname, testname
+
+
+def _collect_nodeids(repo_dir: Path, cache_dir: str, target_path: str) -> list[str]:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            f"{repo_dir}/pyproject.toml",
+            f"--rootdir={repo_dir}",
+            "--collect-only",
+            "-q",
+            "-o",
+            f"cache_dir={cache_dir}",
+            target_path,
+        ],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if "::" in line and not line.strip().startswith("<")
+    ]
+
+
+def cmd_export_test_lists(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo)
+    baseline_nodeids = _collect_nodeids(
+        repo_dir, "/tmp/exp_base_cache", f"{repo_dir}/{args.test_suite_path}"
+    )
+    baseline_key_to_nid = {_nodeid_to_key(nid): nid for nid in baseline_nodeids}
+
+    baseline_cases, baseline_failed, baseline_skipped, baseline_total = _parse_junit_cases(
+        Path(args.baseline_junit)
+    )
+    if baseline_failed:
+        raise RuntimeError(f"Baseline JUnit contains failures: {sorted(baseline_failed)[:5]}")
+
+    pass_to_pass: list[str] = []
+    missing_baseline_nodeids: list[list[str]] = []
+    baseline_passed = 0
+    for key in baseline_cases:
+        if key in baseline_failed or key in baseline_skipped:
+            continue
+        baseline_passed += 1
+        nid = baseline_key_to_nid.get(key)
+        if nid is None:
+            missing_baseline_nodeids.append([key[0], key[1]])
+        else:
+            pass_to_pass.append(nid)
+
+    ref_patch_bytes = sys.stdin.buffer.read()
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "apply", "--binary", "--whitespace=nowarn", "-"],
+        input=ref_patch_bytes,
+        check=True,
+    )
+    dest_file = repo_dir / args.feature_dest
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    dest_file.write_text(Path(args.feature_test).read_text(encoding="utf-8"), encoding="utf-8")
+
+    feature_nodeids = _collect_nodeids(repo_dir, "/tmp/exp_feat_cache", str(dest_file))
+    feature_key_to_nid = {_nodeid_to_key(nid): nid for nid in feature_nodeids}
+
+    junit_out = Path("/tmp/feature_export_junit.xml")
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            f"{repo_dir}/pyproject.toml",
+            f"--rootdir={repo_dir}",
+            "-o",
+            "cache_dir=/tmp/exp_feat_cache",
+            f"--junitxml={junit_out}",
+            "-q",
+            str(dest_file),
+        ],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    expected_feature = [
+        (item[0], item[1])
+        for item in json.loads(Path(args.expected_feature).read_text(encoding="utf-8"))
+    ]
+    actual_cases, actual_failed, actual_skipped, _ = _parse_junit_cases(junit_out)
+    actual_set = set(actual_cases)
+
+    fail_to_pass: list[str] = []
+    missing_feature_nodeids: list[list[str]] = []
+    for key in expected_feature:
+        if key not in actual_set or key in actual_failed or key in actual_skipped:
+            missing_feature_nodeids.append([key[0], key[1]])
+            continue
+        nid = feature_key_to_nid.get(key)
+        if nid is None:
+            missing_feature_nodeids.append([key[0], key[1]])
+        else:
+            fail_to_pass.append(nid)
+
+    print(
+        json.dumps(
+            {
+                "pass_to_pass": sorted(pass_to_pass),
+                "fail_to_pass": sorted(fail_to_pass),
+                "baseline_total": baseline_total,
+                "baseline_passed": baseline_passed,
+                "baseline_skipped": len(baseline_skipped),
+                "baseline_failed": len(baseline_failed),
+                "expected_feature_count": len(expected_feature),
+                "missing_baseline_nodeids": missing_baseline_nodeids,
+                "missing_feature_nodeids": missing_feature_nodeids,
+            }
+        )
+    )
     return 0
 
 
@@ -372,6 +506,14 @@ def main() -> int:
     p_ver.add_argument("--expected-feature", required=True)
     p_ver.add_argument("--actual-junit", required=True)
 
+    p_exp = sub.add_parser("export-test-lists")
+    p_exp.add_argument("--repo", required=True)
+    p_exp.add_argument("--test-suite-path", required=True)
+    p_exp.add_argument("--baseline-junit", required=True)
+    p_exp.add_argument("--expected-feature", required=True)
+    p_exp.add_argument("--feature-test", required=True)
+    p_exp.add_argument("--feature-dest", required=True)
+
     args = parser.parse_args()
     if args.command == "apply-src":
         return cmd_apply_src(args)
@@ -379,6 +521,8 @@ def main() -> int:
         return cmd_record_expected(args)
     if args.command == "verify-report":
         return cmd_verify_report(args)
+    if args.command == "export-test-lists":
+        return cmd_export_test_lists(args)
     return 2
 
 

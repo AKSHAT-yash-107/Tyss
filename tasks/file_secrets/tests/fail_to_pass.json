@@ -1,0 +1,21 @@
+[
+  "tests/test_file_secrets.py::test_binary_crlf_single_trailing_newline_and_bom_preserved[  kept-spaces  \\n-  kept-spaces  ]",
+  "tests/test_file_secrets.py::test_binary_crlf_single_trailing_newline_and_bom_preserved[\\xef\\xbb\\xbfbom-marker-12\\n-\\ufeffbom-marker-12]",
+  "tests/test_file_secrets.py::test_binary_crlf_single_trailing_newline_and_bom_preserved[crlf-marker\\r\\n-crlf-marker]",
+  "tests/test_file_secrets.py::test_binary_crlf_single_trailing_newline_and_bom_preserved[line1\\r\\nline2-line1\\r\\nline2]",
+  "tests/test_file_secrets.py::test_binary_crlf_single_trailing_newline_and_bom_preserved[line1\\r\\nline2\\n-line1\\r\\nline2]",
+  "tests/test_file_secrets.py::test_binary_crlf_single_trailing_newline_and_bom_preserved[line1\\r\\nline2\\r\\n-line1\\r\\nline2]",
+  "tests/test_file_secrets.py::test_binary_crlf_single_trailing_newline_and_bom_preserved[plain-marker\\n-plain-marker]",
+  "tests/test_file_secrets.py::test_binary_crlf_single_trailing_newline_and_bom_preserved[two-crlf\\r\\n\\r\\n-two-crlf\\r\\n]",
+  "tests/test_file_secrets.py::test_binary_crlf_single_trailing_newline_and_bom_preserved[two-lf\\n\\n-two-lf\\n]",
+  "tests/test_file_secrets.py::test_errors_redact_file_contents_and_suppress_cause",
+  "tests/test_file_secrets.py::test_first_non_empty_file_failure_does_not_fallback",
+  "tests/test_file_secrets.py::test_full_precedence_parameter_source_and_no_prompt",
+  "tests/test_file_secrets.py::test_missing_directory_invalid_utf8_and_empty_files_fail",
+  "tests/test_file_secrets.py::test_multiple_nargs_and_non_bool_flag_from_file",
+  "tests/test_file_secrets.py::test_opt_in_decorator_and_manual_option_load_file",
+  "tests/test_file_secrets.py::test_opt_in_default_false_ignores_file_and_validates_bool",
+  "tests/test_file_secrets.py::test_relative_path_resolves_from_cwd",
+  "tests/test_file_secrets.py::test_resilient_parsing_treats_file_errors_as_unset",
+  "tests/test_file_secrets.py::test_resolution_order_direct_before_any_file_and_autoenv"
+]

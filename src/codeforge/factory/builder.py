@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -42,6 +45,7 @@ def _format_toml_str_list(values: list[str]) -> str:
 def _render_task_toml(spec: TaskSpec, patch_sha256: str) -> str:
     container = spec.container
     keywords = ", ".join(f'"{k}"' for k in spec.keywords)
+    license_line = f'license = "{spec.license}"\n' if spec.license else ""
     agent_allowlist_line = (
         f"allowed_hosts = {_format_toml_str_list(container.agent_allowed_hosts)}\n"
         if container.agent_network_mode == "allowlist"
@@ -60,6 +64,8 @@ def _render_task_toml(spec: TaskSpec, patch_sha256: str) -> str:
         "\n"
         "[metadata]\n"
         f'repo = "{spec.repo}"\n'
+        f'repo_url = "{str(spec.repo_url).removesuffix(".git")}"\n'
+        f"{license_line}"
         f'base_version = "{spec.base_version}"\n'
         f'base_commit = "{spec.base_commit}"\n'
         f'feature = "{spec.feature}"\n'
@@ -420,14 +426,8 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
     collected_counts: dict[str, int] = {}
     expected_cases: list[list[str]] = []
     for nodeid in sorted(nodeids):
-        file_part, *rest = nodeid.split("::")
-        module_name = file_part.removesuffix(".py").replace("/", ".")
-        if len(rest) == 1:
-            classname, testname = module_name, rest[0]
-        else:
-            classname = ".".join([module_name, *rest[:-1]])
-            testname = rest[-1]
-        base_func = rest[-1].split("[", 1)[0]
+        classname, testname = _nodeid_to_key(nodeid)
+        base_func = testname.split("[", 1)[0]
         collected_counts[base_func] = collected_counts.get(base_func, 0) + 1
         expected_cases.append([classname, testname])
 
@@ -437,6 +437,146 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
         )
 
     Path(args.output).write_text(json.dumps(expected_cases, indent=2), encoding="utf-8")
+    return 0
+
+
+def _nodeid_to_key(nodeid: str) -> tuple[str, str]:
+    file_part, test_part = nodeid.split("::", 1)
+    module_name = file_part.removesuffix(".py").replace("/", ".")
+    bracket_idx = test_part.find("[")
+    prefix = test_part if bracket_idx == -1 else test_part[:bracket_idx]
+    suffix = "" if bracket_idx == -1 else test_part[bracket_idx:]
+    if "::" in prefix:
+        cls_parts = prefix.split("::")
+        classname = ".".join([module_name, *cls_parts[:-1]])
+        testname = cls_parts[-1] + suffix
+    else:
+        classname = module_name
+        testname = test_part
+    return classname, testname
+
+
+def _collect_nodeids(repo_dir: Path, cache_dir: str, target_path: str) -> list[str]:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            f"{repo_dir}/pyproject.toml",
+            f"--rootdir={repo_dir}",
+            "--collect-only",
+            "-q",
+            "-o",
+            f"cache_dir={cache_dir}",
+            target_path,
+        ],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if "::" in line and not line.strip().startswith("<")
+    ]
+
+
+def cmd_export_test_lists(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo)
+    baseline_nodeids = _collect_nodeids(
+        repo_dir, "/tmp/exp_base_cache", f"{repo_dir}/{args.test_suite_path}"
+    )
+    baseline_key_to_nid = {_nodeid_to_key(nid): nid for nid in baseline_nodeids}
+
+    baseline_cases, baseline_failed, baseline_skipped, baseline_total = _parse_junit_cases(
+        Path(args.baseline_junit)
+    )
+    if baseline_failed:
+        raise RuntimeError(f"Baseline JUnit contains failures: {sorted(baseline_failed)[:5]}")
+
+    pass_to_pass: list[str] = []
+    missing_baseline_nodeids: list[list[str]] = []
+    baseline_passed = 0
+    for key in baseline_cases:
+        if key in baseline_failed or key in baseline_skipped:
+            continue
+        baseline_passed += 1
+        nid = baseline_key_to_nid.get(key)
+        if nid is None:
+            missing_baseline_nodeids.append([key[0], key[1]])
+        else:
+            pass_to_pass.append(nid)
+
+    ref_patch_bytes = sys.stdin.buffer.read()
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "apply", "--binary", "--whitespace=nowarn", "-"],
+        input=ref_patch_bytes,
+        check=True,
+    )
+    dest_file = repo_dir / args.feature_dest
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    dest_file.write_text(Path(args.feature_test).read_text(encoding="utf-8"), encoding="utf-8")
+
+    feature_nodeids = _collect_nodeids(repo_dir, "/tmp/exp_feat_cache", str(dest_file))
+    feature_key_to_nid = {_nodeid_to_key(nid): nid for nid in feature_nodeids}
+
+    junit_out = Path("/tmp/feature_export_junit.xml")
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            f"{repo_dir}/pyproject.toml",
+            f"--rootdir={repo_dir}",
+            "-o",
+            "cache_dir=/tmp/exp_feat_cache",
+            f"--junitxml={junit_out}",
+            "-q",
+            str(dest_file),
+        ],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    expected_feature = [
+        (item[0], item[1])
+        for item in json.loads(Path(args.expected_feature).read_text(encoding="utf-8"))
+    ]
+    actual_cases, actual_failed, actual_skipped, _ = _parse_junit_cases(junit_out)
+    actual_set = set(actual_cases)
+
+    fail_to_pass: list[str] = []
+    missing_feature_nodeids: list[list[str]] = []
+    for key in expected_feature:
+        if key not in actual_set or key in actual_failed or key in actual_skipped:
+            missing_feature_nodeids.append([key[0], key[1]])
+            continue
+        nid = feature_key_to_nid.get(key)
+        if nid is None:
+            missing_feature_nodeids.append([key[0], key[1]])
+        else:
+            fail_to_pass.append(nid)
+
+    print(
+        json.dumps(
+            {
+                "pass_to_pass": sorted(pass_to_pass),
+                "fail_to_pass": sorted(fail_to_pass),
+                "baseline_total": baseline_total,
+                "baseline_passed": baseline_passed,
+                "baseline_skipped": len(baseline_skipped),
+                "baseline_failed": len(baseline_failed),
+                "expected_feature_count": len(expected_feature),
+                "missing_baseline_nodeids": missing_baseline_nodeids,
+                "missing_feature_nodeids": missing_feature_nodeids,
+            }
+        )
+    )
     return 0
 
 
@@ -558,6 +698,14 @@ def main() -> int:
     p_ver.add_argument("--expected-feature", required=True)
     p_ver.add_argument("--actual-junit", required=True)
 
+    p_exp = sub.add_parser("export-test-lists")
+    p_exp.add_argument("--repo", required=True)
+    p_exp.add_argument("--test-suite-path", required=True)
+    p_exp.add_argument("--baseline-junit", required=True)
+    p_exp.add_argument("--expected-feature", required=True)
+    p_exp.add_argument("--feature-test", required=True)
+    p_exp.add_argument("--feature-dest", required=True)
+
     args = parser.parse_args()
     if args.command == "apply-src":
         return cmd_apply_src(args)
@@ -565,6 +713,8 @@ def main() -> int:
         return cmd_record_expected(args)
     if args.command == "verify-report":
         return cmd_verify_report(args)
+    if args.command == "export-test-lists":
+        return cmd_export_test_lists(args)
     return 2
 
 
@@ -644,6 +794,161 @@ fi
 """
 
 
+def _verifier_cache_key(
+    spec: TaskSpec,
+    feature_test_text: str,
+    ref_patch_text: str,
+) -> str:
+    payload = json.dumps(
+        {
+            "repo_url": str(spec.repo_url),
+            "base_commit": spec.base_commit,
+            "test_suite_path": spec.test_suite_path,
+            "feature_test_dest": spec.feature_test_dest,
+            "base_image": spec.container.base_image,
+            "pytest_version": spec.container.pytest_version,
+            "flit_core_version": spec.container.flit_core_version,
+            "verifier_repo_dir": spec.container.verifier_repo_dir,
+            "feature_test_sha256": hashlib.sha256(
+                feature_test_text.replace("\r\n", "\n").encode("utf-8")
+            ).hexdigest(),
+            "ref_patch_sha256": hashlib.sha256(
+                ref_patch_text.replace("\r\n", "\n").encode("utf-8")
+            ).hexdigest(),
+            "verify_helpers_sha256": hashlib.sha256(
+                _render_verify_helpers_py().encode("utf-8")
+            ).hexdigest(),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _validate_verifier_export_payload(
+    data: dict[str, object],
+    *,
+    expected_feature_count: int,
+) -> tuple[list[str], list[str]]:
+    missing_base = data.get("missing_baseline_nodeids") or []
+    if missing_base:
+        raise RuntimeError(f"Missing baseline node IDs from verifier results: {missing_base!r}")
+    missing_feat = data.get("missing_feature_nodeids") or []
+    if missing_feat:
+        raise RuntimeError(
+            f"Missing or failing feature node IDs from verifier results: {missing_feat!r}"
+        )
+
+    baseline_failed = int(data.get("baseline_failed", 0))  # type: ignore[arg-type]
+    if baseline_failed != 0:
+        raise RuntimeError(
+            f"Verifier baseline JUnit has {baseline_failed} failed tests; expected 0."
+        )
+
+    pass_to_pass = sorted(str(x) for x in data["pass_to_pass"])  # type: ignore[attr-defined]
+    fail_to_pass = sorted(str(x) for x in data["fail_to_pass"])  # type: ignore[attr-defined]
+    baseline_passed = int(data["baseline_passed"])  # type: ignore[arg-type]
+    verifier_expected_count = int(data["expected_feature_count"])  # type: ignore[arg-type]
+
+    if len(pass_to_pass) != baseline_passed:
+        raise RuntimeError(
+            f"pass_to_pass count mismatch: exported {len(pass_to_pass)} != "
+            f"baseline passed {baseline_passed}"
+        )
+    if verifier_expected_count != expected_feature_count:
+        raise RuntimeError(
+            f"Verifier expected-feature count mismatch: verifier has "
+            f"{verifier_expected_count}, spec AST expects {expected_feature_count}"
+        )
+    if len(fail_to_pass) != expected_feature_count:
+        raise RuntimeError(
+            f"fail_to_pass count mismatch: exported {len(fail_to_pass)} != "
+            f"expected {expected_feature_count}"
+        )
+    return pass_to_pass, fail_to_pass
+
+
+def _extract_verifier_test_lists(
+    spec: TaskSpec,
+    tests_dir: Path,
+    ref_patch_text: str,
+) -> dict[str, object]:
+    image_tag = f"codeforge-{spec.feature}-verifier-export:latest".lower().replace("_", "-")
+    build_proc = subprocess.run(
+        ["docker", "build", "-t", image_tag, str(tests_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=spec.container.timeout_sec,
+    )
+    if build_proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to build verifier image for {spec.task_name} test export:\n"
+            f"{build_proc.stdout}\n{build_proc.stderr}"
+        )
+
+    export_proc = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-i",
+            "--network=none",
+            image_tag,
+            "python",
+            "/tests/verify_helpers.py",
+            "export-test-lists",
+            "--repo",
+            spec.container.verifier_repo_dir,
+            "--test-suite-path",
+            spec.test_suite_path,
+            "--baseline-junit",
+            "/opt/baseline-junit.xml",
+            "--expected-feature",
+            "/opt/expected-feature-tests.json",
+            "--feature-test",
+            "/tests/feature_test.py",
+            "--feature-dest",
+            spec.feature_test_dest,
+        ],
+        input=ref_patch_text.replace("\r\n", "\n").encode("utf-8"),
+        capture_output=True,
+        timeout=spec.container.timeout_sec,
+    )
+    stdout_text = export_proc.stdout.decode("utf-8", "replace")
+    stderr_text = export_proc.stderr.decode("utf-8", "replace")
+    if export_proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to export verifier test lists for {spec.task_name}:\n"
+            f"{stdout_text}\n{stderr_text}"
+        )
+    return json.loads(stdout_text.strip().splitlines()[-1])  # type: ignore[no-any-return]
+
+
+def _resolve_verifier_test_lists(
+    spec: TaskSpec,
+    spec_dir: Path,
+    tests_dir: Path,
+    feature_test_text: str,
+    ref_patch_text: str,
+    expected_feature_count: int,
+) -> tuple[list[str], list[str]]:
+    cache_key = _verifier_cache_key(spec, feature_test_text, ref_patch_text)
+    cache_path = spec_dir.resolve().parent.parent / "data" / "verifier_cache" / f"{cache_key}.json"
+    if cache_path.is_file():
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        return _validate_verifier_export_payload(
+            cached, expected_feature_count=expected_feature_count
+        )
+
+    raw_data = _extract_verifier_test_lists(spec, tests_dir, ref_patch_text)
+    pass_to_pass, fail_to_pass = _validate_verifier_export_payload(
+        raw_data, expected_feature_count=expected_feature_count
+    )
+    _write_lf_utf8(cache_path, json.dumps(raw_data, indent=2, sort_keys=True) + "\n")
+    return pass_to_pass, fail_to_pass
+
+
 def build_task(
     spec_dir: Path,
     output_dir: Path,
@@ -703,6 +1008,27 @@ def build_task(
         _write_lf_utf8(output_dir / "tests" / "verify_helpers.py", _render_verify_helpers_py()),
         _write_lf_utf8(output_dir / "tests" / feature_test_filename, feature_test_text),
     ]
+
+    pass_to_pass, fail_to_pass = _resolve_verifier_test_lists(
+        spec,
+        spec_dir,
+        output_dir / "tests",
+        feature_test_text,
+        ref_patch_text,
+        validation.expected_feature_test_count,
+    )
+    generated.append(
+        _write_lf_utf8(
+            output_dir / "tests" / "pass_to_pass.json",
+            json.dumps(pass_to_pass, indent=2) + "\n",
+        )
+    )
+    generated.append(
+        _write_lf_utf8(
+            output_dir / "tests" / "fail_to_pass.json",
+            json.dumps(fail_to_pass, indent=2) + "\n",
+        )
+    )
 
     return TaskBuildResult(
         spec=spec,

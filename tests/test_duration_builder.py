@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import tomllib
 from pathlib import Path
 
@@ -137,7 +138,20 @@ def test_schema_validation_rules_and_mutants() -> None:
         )
 
 
-def test_build_works_for_arbitrary_non_duration_spec(tmp_path: Path) -> None:
+def test_build_works_for_arbitrary_non_duration_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "codeforge.factory.builder._resolve_verifier_test_lists",
+        lambda *a, **k: (
+            ["tests/test_base.py::test_existing"],
+            [
+                "tests/test_widget.py::test_export[a]",
+                "tests/test_widget.py::test_export[b]",
+                "tests/test_widget.py::test_trim",
+            ],
+        ),
+    )
     spec_dir = _write_dummy_spec(tmp_path)
     out_dir = tmp_path / "tasks" / "widget"
     result = build_task(spec_dir, out_dir)
@@ -148,7 +162,17 @@ def test_build_works_for_arbitrary_non_duration_spec(tmp_path: Path) -> None:
 
     task_toml = tomllib.loads((out_dir / "task.toml").read_text(encoding="utf-8"))
     assert task_toml["task"]["name"] == "acme/widget"
+    assert task_toml["metadata"]["repo_url"] == "https://github.com/acme/widget"
     assert task_toml["artifacts"] == ["/workspace"]
+
+    p2p = json.loads((out_dir / "tests" / "pass_to_pass.json").read_text(encoding="utf-8"))
+    f2p = json.loads((out_dir / "tests" / "fail_to_pass.json").read_text(encoding="utf-8"))
+    assert p2p == ["tests/test_base.py::test_existing"]
+    assert f2p == [
+        "tests/test_widget.py::test_export[a]",
+        "tests/test_widget.py::test_export[b]",
+        "tests/test_widget.py::test_trim",
+    ]
 
     verifier_df = (out_dir / "tests" / "Dockerfile").read_text(encoding="utf-8")
     assert "duration" not in verifier_df.lower()
@@ -161,6 +185,8 @@ def test_build_works_for_arbitrary_non_duration_spec(tmp_path: Path) -> None:
         "tests/Dockerfile",
         "solution/solve.sh",
         "tests/test.sh",
+        "tests/pass_to_pass.json",
+        "tests/fail_to_pass.json",
     ):
         raw = (out_dir / rel).read_bytes()
         assert not raw.startswith(b"\xef\xbb\xbf")
@@ -223,7 +249,64 @@ def test_duration_spec_validation_instruction_parity_and_isolation(tmp_path: Pat
         "tests/test.sh",
         "tests/verify_helpers.py",
         "tests/test_duration.py",
+        "tests/pass_to_pass.json",
+        "tests/fail_to_pass.json",
     }
+    built_toml = tomllib.loads((out_dir / "task.toml").read_text(encoding="utf-8"))
+    assert built_toml["metadata"]["license"] == "BSD-3-Clause"
+    assert built_toml["metadata"]["repo_url"] == "https://github.com/pallets/click"
+    p2p = json.loads((out_dir / "tests" / "pass_to_pass.json").read_text(encoding="utf-8"))
+    f2p = json.loads((out_dir / "tests" / "fail_to_pass.json").read_text(encoding="utf-8"))
+    assert p2p == sorted(p2p)
+    assert f2p == sorted(f2p)
+    assert len(p2p) == 2434
+    assert len(f2p) == 91
+
+
+def test_verifier_export_count_mismatch_and_missing_nodeid_fail() -> None:
+    from codeforge.factory.builder import _validate_verifier_export_payload
+
+    with pytest.raises(RuntimeError, match="Missing baseline node IDs"):
+        _validate_verifier_export_payload(
+            {
+                "pass_to_pass": ["a::b"],
+                "fail_to_pass": ["c::d"],
+                "baseline_passed": 1,
+                "baseline_failed": 0,
+                "expected_feature_count": 1,
+                "missing_baseline_nodeids": [["tests.x", "test_y"]],
+                "missing_feature_nodeids": [],
+            },
+            expected_feature_count=1,
+        )
+
+    with pytest.raises(RuntimeError, match="pass_to_pass count mismatch"):
+        _validate_verifier_export_payload(
+            {
+                "pass_to_pass": ["a::b"],
+                "fail_to_pass": ["c::d"],
+                "baseline_passed": 2,
+                "baseline_failed": 0,
+                "expected_feature_count": 1,
+                "missing_baseline_nodeids": [],
+                "missing_feature_nodeids": [],
+            },
+            expected_feature_count=1,
+        )
+
+    with pytest.raises(RuntimeError, match="fail_to_pass count mismatch"):
+        _validate_verifier_export_payload(
+            {
+                "pass_to_pass": ["a::b"],
+                "fail_to_pass": ["c::d"],
+                "baseline_passed": 1,
+                "baseline_failed": 0,
+                "expected_feature_count": 2,
+                "missing_baseline_nodeids": [],
+                "missing_feature_nodeids": [],
+            },
+            expected_feature_count=2,
+        )
 
 
 def test_reference_patch_enforces_two_file_allowlist(tmp_path: Path) -> None:

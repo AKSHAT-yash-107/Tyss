@@ -258,6 +258,7 @@ class TaskSpec(BaseModel):
     task_name: OrgNameStr
     version: NonEmptyStr
     description: NonEmptyStr
+    license: NonEmptyStr | None = None
     status: Literal["draft", "accepted"] = "accepted"
     keywords: list[NonEmptyStr] = Field(default_factory=list)
     repo: NonEmptyStr

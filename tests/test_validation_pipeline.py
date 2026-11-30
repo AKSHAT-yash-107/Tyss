@@ -165,6 +165,13 @@ def test_validate_pipeline_handles_broken_solution_mutant_survival_and_infra_err
     )
     (spec_dir / "spec.toml").write_text(spec_toml, encoding="utf-8")
 
+    monkeypatch.setattr(
+        "codeforge.factory.builder._resolve_verifier_test_lists",
+        lambda *a, **k: (
+            ["tests/test_base.py::test_ok"],
+            ["tests/test_widget.py::test_one", "tests/test_widget.py::test_two"],
+        ),
+    )
     monkeypatch.setattr("codeforge.sandbox.validator.find_harbor_executable", lambda: "harbor")
     monkeypatch.setattr(
         "codeforge.sandbox.validator.run_command_with_timeout",
@@ -339,11 +346,21 @@ def test_redaction_skips_trivial_env_values_and_preserves_json_booleans(
     assert parsed["gates"][0]["details"]["secret"] == "<REDACTED>"
 
 
-def test_container_network_config_defaults_and_runtime_override(tmp_path: Path) -> None:
+def test_container_network_config_defaults_and_runtime_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from pydantic import ValidationError
 
     from codeforge.factory import build_task
     from codeforge.schemas import TaskContainerConfig
+
+    monkeypatch.setattr(
+        "codeforge.factory.builder._resolve_verifier_test_lists",
+        lambda *a, **k: (
+            ["tests/test_base.py::test_ok"],
+            ["tests/test_widget.py::test_one", "tests/test_widget.py::test_two"],
+        ),
+    )
 
     default_cfg = TaskContainerConfig(
         base_image="python:3.13-slim",
