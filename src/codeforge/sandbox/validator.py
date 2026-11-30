@@ -6,7 +6,6 @@ import base64
 import hashlib
 import json
 import re
-import shutil
 import sys
 import tempfile
 import time
@@ -20,6 +19,9 @@ from codeforge.factory.builder import build_task
 from codeforge.factory.spec_validator import (
     analyze_feature_tests,
     load_task_spec,
+    safe_remove_tree,
+    safe_resolve_child_dir,
+    validate_task_id,
     validate_task_spec,
 )
 from codeforge.sandbox.docker_harness import (
@@ -384,8 +386,18 @@ def _execute_all_gates(
         hashes_a = _sha256_tree(dir_a)
         hashes_b = _sha256_tree(dir_b)
         det_ok = hashes_a == hashes_b and build_a.validation == build_b.validation
-        if task_dir.exists():
-            shutil.rmtree(task_dir)
+        repo_root = spec_dir.resolve().parent.parent
+        safe_remove_tree(
+            task_dir,
+            forbidden_dirs=(
+                repo_root,
+                repo_root / "tasks",
+                repo_root / "src",
+                repo_root / "tests",
+                repo_root / "fixtures",
+            ),
+            never_inside=(spec_dir, repo_root / "specs"),
+        )
         build_task(spec_dir, task_dir)
         record(
             GateResult(
@@ -649,18 +661,32 @@ def validate_task(
     """Run all build, lint, Harbor, alternative, mutant, and cheat gates for a task."""
     if repeat < 1:
         raise ValueError("--repeat must be >= 1.")
+    task = validate_task_id(task)
+    if "\x00" in str(root) or root.is_symlink():
+        raise ValueError(f"Unsafe or symlinked root directory: {root}")
 
     total_start = time.monotonic()
     root_path = root.resolve()
-    spec_dir = root_path / "specs" / task
-    task_dir = root_path / "tasks" / task
+    spec_dir = safe_resolve_child_dir(root_path / "specs", task)
+    task_dir = safe_resolve_child_dir(root_path / "tasks", task)
 
     timestamp_utc = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = (
-        output_dir.resolve()
-        if output_dir is not None
-        else (root_path / "data" / "validations" / task / timestamp_utc)
-    )
+    if output_dir is not None:
+        if "\x00" in str(output_dir) or output_dir.is_symlink():
+            raise ValueError(f"Unsafe or symlinked validation output_dir: {output_dir}")
+        run_dir = output_dir.resolve()
+        for protected in (
+            root_path,
+            root_path / "specs",
+            root_path / "tasks",
+            root_path / "src",
+            root_path / "tests",
+        ):
+            p_res = protected.resolve()
+            if run_dir == p_res or p_res.is_relative_to(run_dir):
+                raise ValueError(f"Unsafe validation output_dir targeting {run_dir}")
+    else:
+        run_dir = root_path / "data" / "validations" / task / timestamp_utc
     logs_dir = run_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -772,6 +798,8 @@ def validate_all_tasks(
         task_id = entry.name
         task_started = time.monotonic()
         try:
+            validate_task_id(task_id)
+            safe_resolve_child_dir(specs_root, task_id)
             spec = load_task_spec(entry)
         except Exception as exc:
             err_msg = redact_text(f"Unreadable spec.toml: {exc}", project_root=root_path)

@@ -292,3 +292,84 @@ def test_benchmark_task_forbids_patch_content_fields() -> None:
         _make_task(candidate_patch="diff --git a/x b/x")
     with pytest.raises(ValidationError):
         _make_task(gold_patch="diff --git a/x b/x")
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("base_image", "python:3.13-slim\nRUN id"),
+        ("base_image", "python:3.13-slim; rm -rf /"),
+        ("base_image", "python:3.13-slim $(whoami)"),
+        ("apt_packages", ["less && id"]),
+        ("apt_packages", ["less\nRUN id"]),
+        ("agent_user", "agent;id"),
+        ("agent_user", "agent\nUSER root"),
+        ("verifier_runner_user", "ver user"),
+        ("workdir", "/workspace; id"),
+        ("workdir", "/opt/../etc"),
+        ("workdir", "relative/dir"),
+        ("verifier_repo_dir", "/opt/clean\nRUN id"),
+        ("pytest_version", "9.2.0 && id"),
+        ("flit_core_version", "3.12.0;id"),
+        ("agent_allowed_hosts", ["example.com;id"]),
+    ],
+)
+def test_container_config_rejects_dockerfile_and_shell_injection(
+    field_name: str, bad_value: object
+) -> None:
+    from codeforge.schemas import TaskContainerConfig
+
+    kwargs: dict[str, object] = {
+        "base_image": "python:3.13-slim",
+        "pytest_version": "9.2.0",
+        "flit_core_version": "3.12.0",
+    }
+    if field_name == "agent_allowed_hosts":
+        kwargs["agent_network_mode"] = "allowlist"
+    kwargs[field_name] = bad_value
+    with pytest.raises(ValidationError):
+        TaskContainerConfig(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("base_version", "8.5.1; rm -rf /"),
+        ("base_version", "8.5.1\nRUN id"),
+        ("feature", "bad;feature"),
+        ("feature_test_dest", "tests/$(evil).py"),
+        ("test_suite_path", "tests && id"),
+        ("repo", "bad repo"),
+        ("repo_url", "https://example.com/a;b"),
+    ],
+)
+def test_task_spec_rejects_shell_and_git_ref_injection(field_name: str, bad_value: object) -> None:
+    from codeforge.schemas import Rule, TaskContainerConfig, TaskSpec
+
+    container = TaskContainerConfig(
+        base_image="python:3.13-slim",
+        pytest_version="9.2.0",
+        flit_core_version="3.12.0",
+    )
+    kwargs: dict[str, object] = {
+        "task_name": "acme/demo",
+        "version": "0.1.0",
+        "description": "Demo",
+        "repo": "acme/demo",
+        "repo_url": "https://github.com/acme/demo.git",
+        "base_version": "1.0.0",
+        "base_commit": "a" * 40,
+        "feature": "demo",
+        "title": "Demo",
+        "intro": "Intro",
+        "allowed_reference_files": ["src/a.py"],
+        "feature_test_path": "tests/test_demo.py",
+        "feature_test_dest": "tests/test_demo.py",
+        "test_suite_path": "tests",
+        "rules": [Rule(rule_id="R1", order=1, title="One", details=["detail"])],
+        "mutants": [],
+        "container": container,
+    }
+    kwargs[field_name] = bad_value
+    with pytest.raises(ValidationError):
+        TaskSpec(**kwargs)  # type: ignore[arg-type]

@@ -15,6 +15,10 @@ from codeforge.factory.spec_validator import (
     analyze_feature_tests,
     load_task_spec,
     render_instruction_md,
+    safe_remove_tree,
+    safe_resolve_child_dir,
+    safe_resolve_within,
+    validate_task_id,
     validate_task_spec,
 )
 
@@ -28,9 +32,13 @@ __all__ = [
     "draft_task",
     "load_task_spec",
     "render_instruction_md",
+    "safe_remove_tree",
+    "safe_resolve_child_dir",
+    "safe_resolve_within",
     "select_relevant_click_sources",
     "validate_draft_area",
     "validate_draft_id",
+    "validate_task_id",
     "validate_task_spec",
     "verify_draft_in_docker",
 ]

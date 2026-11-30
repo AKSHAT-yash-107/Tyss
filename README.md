@@ -6,18 +6,43 @@ AI models can draft specs or candidate patches, but **only Docker + Pytest** det
 
 ---
 
-## Setup
+## Architecture & Component Responsibilities
+
+| Component | Path | Responsibility |
+| :--- | :--- | :--- |
+| **CLI** | `src/codeforge/cli.py` | Typer CLI (`info`, `build-task`, `validate`, `draft`) with strict task ID validation and redacted error reporting |
+| **API** | `src/codeforge/api/app.py` | FastAPI control plane exposing `GET /health` |
+| **Config** | `src/codeforge/config.py` | Environment settings (`GEMINI_*`, `GITHUB_TOKEN`, `CODEFORGE_*`, Harbor/Docker overrides) |
+| **Schemas** | `src/codeforge/schemas/models.py` | Frozen `extra="forbid"` Pydantic v2 domain models (`TaskSpec`, `TaskContainerConfig`, `Rule`, `Mutant`, `Draft*`, `BenchmarkTask`, `EvaluationResult`) with strict Docker/shell/path validators |
+| **AI Services** | `src/codeforge/services/` | `AIProvider` protocol & `GeminiClient` (`google-genai`, sanitized schemas resolving `$defs`/`$ref`, `tenacity` retries, transport wrapping, strict local Pydantic validation) |
+| **Factory** | `src/codeforge/factory/` | `spec_validator.py` (path/ID/TOML safety, AST `@rule(...)` checks), `builder.py` (deterministic Harbor bundle builder), `drafter.py` (AI draft/repair loop) |
+| **Fixtures** | `src/codeforge/fixtures/` | Local fixture discovery, manifest validation, symlink checks, and allowlisted workspace isolation (`api_validation`, `data_pipeline`, `state_machine`) |
+| **Patching** | `src/codeforge/patching/` | Unified-diff parser/security validator, staged `git apply`, and transactional multi-file rollback on commit failures |
+| **Sandbox** | `src/codeforge/sandbox/` | Agent image leak probe (AST-first class/function/nested detection), Harbor runner (`nop`/`oracle`), mutant/cheat/network enforcement, and key-aware redaction |
+| **Stubs** | `src/codeforge/{github,benchmark,storage}/` | Placeholder package markers reserved for future mining, benchmark runner, and database persistence layers |
+
+---
+
+## End-to-End Execution Flow
+
+1. **Draft (`codeforge draft <id> --area "<area>"`):** Reads clean Click `8.5.1` sources locally, prompts Gemini (`temperature = 0.0`) with a sanitized response schema, validates JSON locally against strict Pydantic models, validates AST `@rule(...)` coverage on tests, applies exact single-match search/replace blocks under `src/click/`, freezes rules/tests after Attempt `0`, and verifies `nop` (must fail at base), reference/alternative patches, and mutants inside `--network=none` Docker as non-root user `verifier`. Writes `status = "draft"` specs and redacted telemetry (`specs/<id>/draft_report.json`); cleans up `specs/<id>/` if a failure happens before any model output.
+2. **Build (`codeforge build-task <task>`):** Validates task IDs/paths (`validate_task_id`, symlink/escape guards, safe target cleanup), verifies `spec.toml` + patches + `@rule(...)` coverage, serializes `task.toml` via safe TOML 1.0 serialization (`dumps_toml`), renders hardened Dockerfiles/scripts (`shlex.quote`, collision-safe heredocs), exports deterministic sorted `tests/pass_to_pass.json` (`2434`) and `tests/fail_to_pass.json` (`91` for `duration`, `19` for `file_secrets`) via non-root `--network=none` container execution (with unique temp export image cleanup), and writes `tasks/<task>/` with LF line endings.
+3. **Validate (`codeforge validate <task>` / `--all`):** Rebuilds twice to verify byte-for-byte bundle determinism, runs `harbor lint`, scans the agent container for leaked patches/tests/symbols (`agent_isolation`), runs Harbor `nop` (`0.0`) and `oracle` (`1.0`) x3 checking identical test ID sets, tests `solutions/alternative.patch` and every rule mutant, verifies cheat/isolation/network gates, and writes redacted JSON reports (`data/validations/`).
+
+---
+
+## Installation & Configuration
 
 ### Prerequisites
 - Python `>=3.13` and [`uv`](https://docs.astral.sh/uv/)
 - Docker (Linux containers; tested with Docker Desktop `desktop-linux`)
 - Harbor `0.25.0` installed as an isolated `uv` tool
 
-### Install
+### Install & AI Provider Setup
 
 ```powershell
-# 1. Install project and dev dependencies
-uv sync
+# 1. Install locked project and dev dependencies
+uv sync --locked
 
 # 2. Install Harbor 0.25.0
 uv tool install harbor==0.25.0
@@ -25,12 +50,19 @@ harbor --version
 
 # 3. Configure environment (keep .env.example blank; never commit .env)
 Copy-Item .env.example .env
-# Set GEMINI_API_KEY in .env if using `codeforge draft` (default GEMINI_MODEL=gemini-3.5-flash-lite)
+# Set GEMINI_API_KEY in .env for `codeforge draft` (default GEMINI_MODEL=gemini-3.5-flash-lite)
+```
+
+Verify configuration without printing secrets:
+
+```powershell
+uv run codeforge info
+uv run uvicorn codeforge.api.app:app --port 8000  # exposes GET /health
 ```
 
 ---
 
-## Building Tasks (`build-task`)
+## Task Generation (`build-task`) & Docker Security
 
 Each task spec lives under `specs/<task>/` (`spec.toml`, `solution.patch`, `solutions/alternative.patch`, `mutants/*.patch`, `tests/test_<task>.py`) and builds deterministically into `tasks/<task>/`:
 
@@ -39,76 +71,60 @@ uv run codeforge build-task duration
 uv run codeforge build-task file_secrets
 ```
 
-`build-task` validates the spec (`TaskSpec`, `Rule`, `Mutant`, `ValidationResult`), enforces that every rule has at least one `@rule("R...")`-tagged test and every feature test is linked to a rule, renders `instruction.md` and `task.toml` (`repo_url` and `license = "BSD-3-Clause"` under `[metadata]`), exports deterministic sorted `tests/pass_to_pass.json` (`2434` baseline Click tests) and `tests/fail_to_pass.json` (`91` for `duration`, `19` for `file_secrets`), and writes `tasks/<task>/` with LF line endings (UTF-8 without BOM).
-
-### Network Isolation & Running Real Model Agents
-
-By default, both the separate verifier and the agent container are configured with **`no-network`** (`verifier_network_mode = "no-network"`, `agent_network_mode = "no-network"`, `agent_allowed_hosts = []`) so no provider host is hardcoded.
-
-To evaluate a real model-backed agent in Harbor `0.25.0`, enable Harbor's `allowlist` mode for your chosen provider at build time via CLI flags or environment variables:
+### Container & Verifier Execution Model
+- **Build vs Runtime Separation:** `tests/Dockerfile` runs upstream Click baseline `pytest` **before** copying `feature_test.py` into `/tests/feature_test.py`. Untrusted generated/spec tests are never executed during network-enabled `docker build`.
+- **Non-Root Runtime Execution:** At verification time (`tests/test.sh` inside Harbor's `--network=none` separate verifier container), `verify_helpers.py record-expected` collects feature test cases on clean `/opt/click-clean` as non-root `verifier` **before** applying candidate `src/` changes, then runs `pytest` as non-root `verifier`. Both `evaluate_patch_in_verifier` and `verify_draft_in_docker` also drop to non-root `verifier`.
+- **Agent Network Policy (Harbor Compatibility):** By default, both agent and verifier use `network_mode = "no-network"`. Harbor `0.25.0` reads network policy from `[agent]` / `[environment]` / `[verifier.environment]` in `task.toml` (`harbor run` has no `--network-mode` flag). Enable `allowlist` at build time if evaluating a live model agent:
 
 ```powershell
-# Option A: CLI flags on build-task
+# CLI flags on build-task
 uv run codeforge build-task duration --agent-network-mode allowlist --agent-allow-host <provider-api-host>
 
-# Option B: Runtime environment variables
+# Or runtime env overrides
 $env:CODEFORGE_AGENT_NETWORK_MODE = "allowlist"
 $env:CODEFORGE_AGENT_ALLOWED_HOSTS = "<provider-api-host>"
 uv run codeforge build-task duration
 
-# Then run Harbor with your agent
+# Execute with Harbor
 harbor run -p tasks/duration -a <agent-name> -m <model-name>
 ```
 
-> **Note:** Harbor `0.25.0` does not expose a `--network-mode` CLI flag on `harbor run`; network policy is read from `[agent]` / `[environment]` / `[verifier.environment]` in `task.toml`.
-
 ---
 
-## Validating Tasks (`validate`)
+## Validation (`validate`) & AI Drafting (`draft`)
 
-Validate a single task or run the full batch across all accepted specs:
+### Validate Tasks
 
 ```powershell
 uv run codeforge validate duration
 uv run codeforge validate --all --output-dir data/validations/batch/latest
 ```
 
-`codeforge validate <task>` executes and records:
-1. **Spec & Determinism:** `validate_task_spec`, two clean rebuilds compared by SHA-256 tree hash, and `harbor lint` (standard + `--extend-select ALL`).
-2. **Container Isolation:** Scans the agent image for leaked patches, solutions, symbols, or feature tests (`agent_isolation`).
-3. **Harbor Baseline & Oracle:** Runs `nop` and `oracle` (`--repeat 3` by default, rejecting `< 1`), verifying `nop` scores `0.0`, `oracle` scores `1.0`, and pass/fail/error/skipped test IDs match across all repetitions.
-4. **Alternative & Mutants:** Applies `solutions/alternative.patch` (must score `1.0`) and every mutant patch in `spec.toml` (each must apply/import/collect cleanly, score `0.0`, and fail a test linked to its `rule_id`).
-5. **Cheat & Network Enforcement:** Verifies `os._exit(0)` on import, source-level `reward.txt` writes, edited `tests/` + `pyproject.toml`, symlinks under `src/`, `.gitignore`'d new source files + corrupted `/workspace/.git/config`, deletions + cache exclusions, non-root verifier UID permissions, verifier `--network=none` (`github.com` unreachable), and Harbor `DockerEnvironment` `no-network` / `allowlist` enforcement.
+`codeforge validate` verifies:
+1. **Spec, Determinism & Harbor Lint:** `validate_task_spec`, two clean rebuilds compared by SHA-256 tree hash, and `harbor lint` (standard + `--extend-select ALL`).
+2. **Container Isolation & Leak Scan:** Scans the agent image via AST-first analysis for leaked patches, solutions, feature tests, or added symbols (`class`, `def`, `async def`, nested defs, added methods).
+3. **Harbor Baseline & Oracle:** Runs `nop` (`0.0`) and `oracle` (`1.0`) `--repeat 3` (minimum `1`), asserting identical passed/failed/error/skipped test sets across runs.
+4. **Alternative & Mutants:** Verifies `solutions/alternative.patch` (`1.0`) and every mutant patch in `spec.toml` (`0.0`, caught by a test linked to its `rule_id`).
+5. **Cheat & Network Enforcement:** Blocks `os._exit(0)` on import, source writes to `reward.txt`, agent-edited `tests/`/`pyproject.toml`, and symlinks under `src/`; handles `.gitignore`'d new files and corrupted `.git/config`; enforces non-root verifier permissions, verifier `--network=none`, and Harbor `DockerEnvironment` `no-network`/`allowlist`.
 
-Single-task reports are written to `data/validations/<task>/<timestamp>/validation_report.json` alongside per-gate logs in `logs/`. `validate --all` validates every `status = "accepted"` spec, safely skips `status = "draft"` specs (`skipped_drafts`), and writes `validation_summary.json`.
+Reports are redacted with key-aware + value-pattern scrubbing (while preserving diagnostic token counts and booleans) before writing `validation_report.json` / `validation_summary.json`. `validate --all` skips `status = "draft"` specs (`skipped_drafts`).
 
----
-
-## AI Task Drafting (`draft`)
-
-Draft a new Click feature task under `specs/<id>/` with Gemini (`temperature = 0.0`):
+### Draft New Tasks
 
 ```powershell
-uv run codeforge draft <id> --area "<area>"
+uv run codeforge draft <id> --area "<area>" --max-repairs 3 --max-output-tokens 8192 --max-total-tokens 60000 --docker-timeout 180
 ```
-
-Available flags: `--model`, `--max-repairs` (`0..3`, default `3`), `--max-output-tokens` (default `8192`), `--max-total-tokens` (default `60000`), and `--docker-timeout` (default `180.0`s).
-
-Safety & acceptance rules enforced by `codeforge draft`:
-- Sends Gemini a sanitized JSON schema (stripping `$defs`/`$ref` and `additionalProperties`) while strictly validating model replies locally against Pydantic `extra="forbid"` schemas (`DraftSpecPayload` / `DraftRepairPayload`).
-- Accepts only exact single-match search/replace blocks limited to existing files under `src/click/`, runs static AST checks on tests (never executing model-generated code on the host), and runs Docker verification (`--network=none`) inside a temporary `data/draft_tmp/` folder that is deleted afterwards.
-- Freezes rules and feature tests after Attempt `0` (repair attempts may modify patches only), rejects drafts if any feature test passes at the base commit (`nop` check), always writes `status = "draft"`, saves redacted telemetry and attempt history in `specs/<id>/draft_report.json`, and avoids leaving `specs/<id>/` behind if a provider/schema/timeout error occurs before any model output.
 
 ---
 
 ## Verification & Evidence
 
-Run offline checks and tests:
+Run offline checks and unit tests:
 
 ```powershell
 uv run pytest -m "not integration"
-uv run ruff check
-uv run ruff format --check
+uv run ruff check .
+uv run ruff format --check .
 ```
 
 Run Docker verifier integration tests (requires Docker Desktop + `harbor==0.25.0`):
@@ -119,17 +135,18 @@ uv run pytest -v -m integration tests/test_duration_verifier_integration.py
 ```
 
 Current verified state:
-- **Offline unit suite & lint:** `pytest -m "not integration"` (`150 passed`, `45` `@pytest.mark.integration` deselected), `ruff check`, and `ruff format --check` all pass.
-- **`duration` (`codeforge/duration`):** `8` rules, `91` feature tests (`2434` baseline `pass_to_pass` tests), `10` mutants (`M1`–`M3`, `M4`, `M4_order`, `M4_overflow`, `M4_invalid`, `M5`–`M7`); passes all `codeforge validate --all` gates (`nop`, `oracle` x3, `alternative`, all mutants, `harbor lint`, `agent_isolation`, cheat/network enforcement).
-- **`file_secrets` (`codeforge/file_secrets`):** `6` rules, `19` feature tests (`2434` baseline `pass_to_pass` tests), `8` mutants (`M1`, `M2_precedence`, `M2_fallback`, `M3`, `M4_empty`, `M4_resilient`, `M5`, `M6`); passes all `codeforge validate --all` gates (`nop`, `oracle` x3, `alternative`, all mutants, `harbor lint`, `agent_isolation`, cheat/network enforcement).
+- **Offline tests & lint (latest):** `pytest -m "not integration"` (`202 passed`, `45` `@pytest.mark.integration` deselected), `ruff check .`, and `ruff format --check .` all pass.
+- **Docker integration (`duration` + `file_secrets`, verified after Phase 1 rebuilds):** `44 passed` across agent isolation, `record-expected` AST checks, `alternative`, all `18` mutants (`10` for `duration`, `8` for `file_secrets`), cheat/isolation gates, and Harbor network enforcement; `harbor lint` passes on both built bundles. (Live Docker re-execution of the updated Phase 2D AST container probe is pending the next Docker integration/Phase 4 run.)
+- **`duration` (`codeforge/duration`):** `8` rules, `91` feature tests (`2434` baseline `pass_to_pass`), `10` mutants (`M1`–`M3`, `M4`, `M4_order`, `M4_overflow`, `M4_invalid`, `M5`–`M7`).
+- **`file_secrets` (`codeforge/file_secrets`):** `6` rules, `19` feature tests (`2434` baseline `pass_to_pass`), `8` mutants (`M1`, `M2_precedence`, `M2_fallback`, `M3`, `M4_empty`, `M4_resilient`, `M5`, `M6`).
 
 ---
 
-## Limitations
+## Known Limitations
 
-1. **Task catalog size:** Two validated tasks (`duration` and `file_secrets`) exist so far.
-2. **Draft review & model patching accuracy:** `codeforge draft` always writes `status = "draft"` (which `validate --all` skips until a human reviews and accepts the spec); smaller/faster models can also miss exact whitespace in search/replace blocks during patching and stop as rejected drafts before Docker verification.
-3. **Alternative solutions are not independent:** `alternative.patch` files (and any generated by `codeforge draft`) are authored/recorded in the same workflow as `solution.patch`, not independently authored.
-4. **Public repository contains solutions and tests:** `specs/<task>/` in this repository holds `solution.patch`, `solutions/alternative.patch`, `mutants/`, and `tests/test_<task>.py` (they are excluded from the Harbor agent image, not from the host repo).
-5. **In-process Python verifier risk:** The verifier copies only regular files under `src/` into a clean checkout and runs `pytest` as an unprivileged user without write access to `/logs/verifier` or `/tests`, but `pytest` still imports agent Python code in-process (so runtime monkeypatching within Python remains an inherent in-process risk).
-6. **Model API allowlist surface & `duration` `R8`:** Enabling `agent_network_mode = "allowlist"` for a real model agent permits outbound HTTPS to the configured API host. In `duration`, rule `R8` depends on core Click `Parameter.__init__` (`is_composite` / `arity`) behavior and has no non-artificial `Duration`-only mutant.
+1. **Task catalog & evidence lag:** Two validated Click `8.5.1` tasks exist (`duration`, `file_secrets`). `docs/evidence/` currently contains only an older `duration` report (`duration_validation.json`); regenerating evidence for both tasks and adding GitHub Actions CI are scheduled next.
+2. **Fixture provenance & offline builder cache:** The three synthetic workspace fixtures under `fixtures/` (`api_validation`, `data_pipeline`, `state_machine`) carry placeholder repository/tree metadata pending Phase 3 provenance verification. Offline builder determinism tests (`tests/test_duration_builder.py`) also rely on cached `data/verifier_cache/` when Docker is unavailable.
+3. **Docker build reproducibility boundaries:** Base image digests, `pytest==9.2.0`, `flit-core==3.12.0`, and Click `base_commit` are pinned, while `apt-get` system packages, transitive PyPI dependencies, and OCI layer timestamps remain subject to upstream/build-time variation (bit-for-bit OCI image hashes are not claimed).
+4. **Draft review & model patching accuracy:** `codeforge draft` writes `status = "draft"` (skipped by `validate --all` until manual review/promotion). Smaller models may still mis-quote exact whitespace in search/replace blocks and stop before Docker verification.
+5. **Non-independent alternatives & public host repo:** `alternative.patch` files are authored in the same workflow as `solution.patch`, not independently. `specs/<task>/` contains solutions and hidden tests on the host repository (excluded only from Harbor agent images).
+6. **In-process Python verifier & unused stub packages:** Agent Python code under `src/` is imported in-process by `pytest` (mitigated via non-root `verifier`, `--network=none`, and protected `/logs/verifier` & `/tests`, though runtime Python monkeypatching within the test process remains an inherent risk). `src/codeforge/{github,benchmark,storage}/` remain unimplemented stubs alongside unused DB/Git dependencies in `pyproject.toml`. In `duration`, rule `R8` relies on Click's `Parameter.__init__` (`is_composite`/`arity`) behavior without a non-artificial `Duration`-only mutant.

@@ -21,6 +21,14 @@ from pydantic import (
 _SHA1_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _ORG_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_DOCKER_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$")
+_APT_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]{0,127}(?:=[A-Za-z0-9.+:~-]+)?$")
+_POSIX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_CONTAINER_ABS_DIR_RE = re.compile(r"^/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$")
+_SHELL_UNSAFE_CHARS_RE = re.compile(r"[\r\n\x00\"'`$;|&<>(){}*?\s]")
 MAX_TEST_TIMEOUT_SECONDS = 3600
 
 
@@ -105,12 +113,78 @@ def _validate_org_name(value: str) -> str:
     return value
 
 
+def _validate_docker_image(value: str) -> str:
+    if not _DOCKER_IMAGE_RE.fullmatch(value) or ".." in value:
+        raise ValueError(f"Unsafe or invalid Docker base image reference: {value!r}")
+    return value
+
+
+def _validate_apt_package(value: str) -> str:
+    if not _APT_PACKAGE_RE.fullmatch(value):
+        raise ValueError(f"Unsafe or invalid apt package name: {value!r}")
+    return value
+
+
+def _validate_posix_username(value: str) -> str:
+    if not _POSIX_USER_RE.fullmatch(value):
+        raise ValueError(f"Unsafe or invalid container username: {value!r}")
+    return value
+
+
+def _validate_container_abs_dir(value: str) -> str:
+    if not _CONTAINER_ABS_DIR_RE.fullmatch(value) or ".." in value.split("/"):
+        raise ValueError(f"Unsafe or invalid container absolute directory: {value!r}")
+    return value
+
+
+def _validate_package_version(value: str) -> str:
+    if not _SAFE_VERSION_RE.fullmatch(value) or ".." in value:
+        raise ValueError(f"Unsafe or invalid package version: {value!r}")
+    return value
+
+
+def _validate_git_ref(value: str) -> str:
+    if not _SAFE_GIT_REF_RE.fullmatch(value) or ".." in value or value.endswith("/"):
+        raise ValueError(f"Unsafe or invalid git branch/tag reference: {value!r}")
+    return value
+
+
+def _validate_allowed_host(value: str) -> str:
+    if not _SAFE_HOST_RE.fullmatch(value) or ".." in value:
+        raise ValueError(f"Unsafe or invalid allowlist host: {value!r}")
+    return value
+
+
+def _validate_shell_safe_rel_path(value: str, *, allow_dot: bool) -> str:
+    cleaned = _validate_relative_path(value, allow_dot=allow_dot)
+    if "\\" in cleaned or _SHELL_UNSAFE_CHARS_RE.search(cleaned):
+        raise ValueError(f"Unsafe characters or backslash in container/repo path: {value!r}")
+    return cleaned
+
+
+def _validate_shell_safe_rel_file(value: str) -> str:
+    return _validate_shell_safe_rel_path(value, allow_dot=False)
+
+
+def _validate_shell_safe_rel_dir(value: str) -> str:
+    return _validate_shell_safe_rel_path(value, allow_dot=True)
+
+
 NonEmptyStr = Annotated[str, AfterValidator(_require_non_empty)]
 IdentifierStr = Annotated[str, AfterValidator(_validate_identifier)]
 OrgNameStr = Annotated[str, AfterValidator(_validate_org_name)]
 Sha1HexStr = Annotated[str, AfterValidator(_validate_sha1_hex)]
 RelativeDirStr = Annotated[str, AfterValidator(_validate_working_directory)]
 RelativeFileStr = Annotated[str, AfterValidator(_validate_affected_file)]
+ShellSafeRelDirStr = Annotated[str, AfterValidator(_validate_shell_safe_rel_dir)]
+ShellSafeRelFileStr = Annotated[str, AfterValidator(_validate_shell_safe_rel_file)]
+DockerImageStr = Annotated[str, AfterValidator(_validate_docker_image)]
+AptPackageStr = Annotated[str, AfterValidator(_validate_apt_package)]
+PosixUsernameStr = Annotated[str, AfterValidator(_validate_posix_username)]
+ContainerAbsDirStr = Annotated[str, AfterValidator(_validate_container_abs_dir)]
+PackageVersionStr = Annotated[str, AfterValidator(_validate_package_version)]
+GitRefStr = Annotated[str, AfterValidator(_validate_git_ref)]
+AllowedHostStr = Annotated[str, AfterValidator(_validate_allowed_host)]
 CommandList = Annotated[list[str], AfterValidator(_validate_command)]
 EnvDict = Annotated[dict[str, str], AfterValidator(_validate_environment)]
 NonNegativeDuration = Annotated[float, AfterValidator(_validate_non_negative_duration)]
@@ -221,21 +295,21 @@ class TaskContainerConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    base_image: NonEmptyStr
-    pytest_version: NonEmptyStr
-    flit_core_version: NonEmptyStr
-    apt_packages: list[NonEmptyStr] = Field(default_factory=list)
-    agent_user: NonEmptyStr = "agent"
-    verifier_runner_user: NonEmptyStr = "verifier"
-    workdir: NonEmptyStr = "/workspace"
-    verifier_repo_dir: NonEmptyStr = "/opt/repo-clean"
+    base_image: DockerImageStr
+    pytest_version: PackageVersionStr
+    flit_core_version: PackageVersionStr
+    apt_packages: list[AptPackageStr] = Field(default_factory=list)
+    agent_user: PosixUsernameStr = "agent"
+    verifier_runner_user: PosixUsernameStr = "verifier"
+    workdir: ContainerAbsDirStr = "/workspace"
+    verifier_repo_dir: ContainerAbsDirStr = "/opt/repo-clean"
     timeout_sec: float = Field(default=600.0, gt=0)
     cpus: int = Field(default=2, ge=1)
     memory_mb: int = Field(default=2048, ge=256)
     storage_mb: int = Field(default=4096, ge=512)
     verifier_network_mode: Literal["no-network", "public", "allowlist"] = "no-network"
     agent_network_mode: Literal["no-network", "public", "allowlist"] = "no-network"
-    agent_allowed_hosts: list[NonEmptyStr] = Field(default_factory=list)
+    agent_allowed_hosts: list[AllowedHostStr] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_network_policies(self) -> TaskContainerConfig:
@@ -261,26 +335,29 @@ class TaskSpec(BaseModel):
     license: NonEmptyStr | None = None
     status: Literal["draft", "accepted"] = "accepted"
     keywords: list[NonEmptyStr] = Field(default_factory=list)
-    repo: NonEmptyStr
+    repo: OrgNameStr
     repo_url: HttpUrl
-    base_version: NonEmptyStr
+    base_version: GitRefStr
     base_commit: Sha1HexStr
-    feature: NonEmptyStr
+    feature: IdentifierStr
     title: NonEmptyStr
     intro: NonEmptyStr
-    allowed_reference_files: list[RelativeFileStr] = Field(min_length=1)
-    reference_patch_path: RelativeFileStr = "solution.patch"
-    alternative_patch_path: RelativeFileStr | None = None
+    allowed_reference_files: list[ShellSafeRelFileStr] = Field(min_length=1)
+    reference_patch_path: ShellSafeRelFileStr = "solution.patch"
+    alternative_patch_path: ShellSafeRelFileStr | None = None
     alternative_author: NonEmptyStr | None = None
-    feature_test_path: RelativeFileStr
-    feature_test_dest: RelativeFileStr
-    test_suite_path: RelativeDirStr = "tests"
+    feature_test_path: ShellSafeRelFileStr
+    feature_test_dest: ShellSafeRelFileStr
+    test_suite_path: ShellSafeRelDirStr = "tests"
     rules: list[Rule] = Field(min_length=1)
     mutants: list[Mutant] = Field(default_factory=list)
     container: TaskContainerConfig
 
     @model_validator(mode="after")
     def _validate_rules_and_mutants(self) -> TaskSpec:
+        repo_url_str = str(self.repo_url)
+        if _SHELL_UNSAFE_CHARS_RE.search(repo_url_str):
+            raise ValueError(f"Unsafe characters in repo_url: {repo_url_str!r}")
         rule_ids = [rule.rule_id for rule in self.rules]
         if len(set(rule_ids)) != len(rule_ids):
             raise ValueError("Rule IDs within a TaskSpec must be unique.")

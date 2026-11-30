@@ -6,6 +6,7 @@ import hashlib
 import json
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -16,6 +17,7 @@ from codeforge.factory import (
     build_task,
     load_task_spec,
     render_instruction_md,
+    validate_task_id,
     validate_task_spec,
 )
 from codeforge.patching import PatchSecurityError, validate_patch
@@ -334,3 +336,196 @@ def test_default_gemini_model_and_blank_env_example(
     env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
     assert "GEMINI_API_KEY=\n" in env_example
     assert "GEMINI_MODEL=gemini-3.5-flash-lite" in env_example
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../other",
+        "../../etc",
+        "a/b",
+        "a\\b",
+        "/etc/passwd",
+        "C:\\Windows",
+        "C:widget",
+        "bad id",
+        "BadUpper",
+        "bad\x00id",
+        "all",
+        "batch",
+    ],
+)
+def test_task_id_and_cli_build_reject_traversal_and_unsafe_ids(tmp_path: Path, bad_id: str) -> None:
+    from typer.testing import CliRunner
+
+    from codeforge.cli import app as cli_app
+
+    with pytest.raises(ValueError):
+        validate_task_id(bad_id)
+
+    res = CliRunner().invoke(cli_app, ["build-task", bad_id, "--root", str(tmp_path)])
+    assert res.exit_code != 0
+
+
+def test_build_task_blocks_unsafe_deletion_and_symlinks_while_allowing_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "codeforge.factory.builder._resolve_verifier_test_lists",
+        lambda *a, **k: (
+            ["tests/test_base.py::test_existing"],
+            [
+                "tests/test_widget.py::test_export[a]",
+                "tests/test_widget.py::test_export[b]",
+                "tests/test_widget.py::test_trim",
+            ],
+        ),
+    )
+    spec_dir = _write_dummy_spec(tmp_path)
+    unrelated_sentinel = tmp_path / "specs" / "keep_me.txt"
+    unrelated_sentinel.write_text("do not delete", encoding="utf-8")
+
+    # Reject deleting project root / ancestor of spec_dir, specs/, or inside specs/
+    for bad_out in (tmp_path, tmp_path / "specs", spec_dir, tmp_path / "specs" / "other"):
+        with pytest.raises(ValueError, match="Refusing to delete"):
+            build_task(spec_dir, bad_out)
+    assert unrelated_sentinel.read_text(encoding="utf-8") == "do not delete"
+
+    # Reject symlinked output_dir and symlinked patch path inside spec_dir
+    out_dir = tmp_path / "tasks" / "widget"
+    out_dir.mkdir(parents=True)
+    orig_is_symlink = Path.is_symlink
+
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda self: True if self == out_dir else orig_is_symlink(self),
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        build_task(spec_dir, out_dir)
+
+    patch_path = spec_dir / "solution.patch"
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda self: True if self == patch_path else orig_is_symlink(self),
+    )
+    _, bad_val = validate_task_spec(spec_dir)
+    assert not bad_val.valid
+    assert any("Symlink" in e for e in bad_val.errors)
+    monkeypatch.setattr(Path, "is_symlink", orig_is_symlink)
+
+    # Legitimate repeated regeneration succeeds cleanly
+    res1 = build_task(spec_dir, out_dir)
+    res2 = build_task(spec_dir, out_dir)
+    assert res1.output_dir == out_dir
+    assert res2.output_dir == out_dir
+    assert (out_dir / "task.toml").is_file()
+
+
+def test_verifier_dockerfile_never_executes_generated_tests_at_build_and_export_cleans_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from codeforge.factory.builder import _extract_verifier_test_lists
+
+    monkeypatch.setattr(
+        "codeforge.factory.builder._resolve_verifier_test_lists",
+        lambda *a, **k: (
+            ["tests/test_base.py::test_existing"],
+            [
+                "tests/test_widget.py::test_export[a]",
+                "tests/test_widget.py::test_export[b]",
+                "tests/test_widget.py::test_trim",
+            ],
+        ),
+    )
+    spec_dir = _write_dummy_spec(tmp_path)
+    out_dir = tmp_path / "tasks" / "widget"
+    res = build_task(spec_dir, out_dir)
+
+    verifier_df = (out_dir / "tests" / "Dockerfile").read_text(encoding="utf-8")
+    copy_idx = verifier_df.index("COPY test_widget.py /tests/feature_test.py")
+    baseline_idx = verifier_df.index("--junitxml=/tmp/baseline-junit.xml")
+    assert baseline_idx < copy_idx
+    assert "record-expected" not in verifier_df
+    assert "su -s /bin/sh verifier" in verifier_df
+
+    test_sh = (out_dir / "tests" / "test.sh").read_text(encoding="utf-8")
+    assert "su -s /bin/sh verifier" in test_sh
+    assert "verify_helpers.py record-expected" in test_sh
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        del kwargs
+        seen_cmds.append(cmd)
+        if cmd[:2] == ["docker", "build"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[:2] == ["docker", "run"]:
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"boom")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("codeforge.factory.builder.subprocess.run", _fake_run)
+    with pytest.raises(RuntimeError, match="Failed to export verifier test lists"):
+        _extract_verifier_test_lists(res.spec, out_dir / "tests", "patch")
+
+    assert any(c[:2] == ["docker", "run"] and "--network=none" in c for c in seen_cmds)
+    assert any(c[:2] == ["docker", "run"] and "su -s /bin/sh verifier" in c[-1] for c in seen_cmds)
+    assert any(c[:3] == ["docker", "rmi", "-f"] for c in seen_cmds)
+
+
+def test_task_toml_and_solve_sh_escape_adversarial_quotes_newlines_and_sections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codeforge.factory.builder import _render_solve_sh, _render_task_toml
+
+    container = TaskContainerConfig(
+        base_image="python:3.13-slim@sha256:" + ("0" * 64),
+        pytest_version="9.2.0",
+        flit_core_version="3.12.0",
+        agent_network_mode="allowlist",
+        agent_allowed_hosts=["api.example.com"],
+    )
+    evil_desc = 'Line 1 "quoted"\n[evil]\npwned = true\n\\x1b\tindented'
+    evil_kw = 'k"1\n[injected]'
+    spec = TaskSpec(
+        task_name="acme/evil-escape",
+        version="0.1.0",
+        description=evil_desc,
+        license='BSD "custom"\n[extra]',
+        keywords=[evil_kw],
+        repo="acme/demo",
+        repo_url="https://github.com/acme/demo.git",
+        base_version="1.0.0",
+        base_commit="a" * 40,
+        feature="demo",
+        title="Title",
+        intro="Intro",
+        allowed_reference_files=["src/a.py"],
+        feature_test_path="tests/test_demo.py",
+        feature_test_dest="tests/test_demo.py",
+        rules=[Rule(rule_id="R1", order=1, title="One", details=["detail"])],
+        mutants=[],
+        container=container,
+    )
+    toml_text = _render_task_toml(spec, "b" * 64)
+    parsed = tomllib.loads(toml_text)
+    assert "evil" not in parsed
+    assert "injected" not in parsed
+    assert "extra" not in parsed
+    assert parsed["task"]["description"] == evil_desc
+    assert parsed["task"]["keywords"] == [evil_kw]
+    assert parsed["metadata"]["license"] == 'BSD "custom"\n[extra]'
+
+    # Delimiter collision inside patch text must not prematurely close solve.sh heredoc
+    patch_with_marker = (
+        "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+__CODEFORGE_REFERENCE_PATCH__\n"
+    )
+    solve_sh = _render_solve_sh("/workspace", patch_with_marker)
+    assert "__CODEFORGE_REFERENCE_PATCH___END" in solve_sh

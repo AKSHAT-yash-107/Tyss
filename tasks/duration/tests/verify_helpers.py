@@ -205,6 +205,7 @@ def _ast_expected_func_counts(feature_test: Path) -> dict[str, int]:
 def cmd_record_expected(args: argparse.Namespace) -> int:
     feature_path = Path(args.feature_test)
     ast_counts = _ast_expected_func_counts(feature_path)
+    cache_dir = getattr(args, "cache_dir", "/tmp/feature-cache")
     proc = subprocess.run(
         [
             sys.executable,
@@ -216,7 +217,7 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
             "--collect-only",
             "-q",
             "-o",
-            "cache_dir=/tmp/feature-cache",
+            f"cache_dir={cache_dir}",
             str(feature_path),
         ],
         capture_output=True,
@@ -499,6 +500,7 @@ def main() -> int:
     p_rec.add_argument("--repo", required=True)
     p_rec.add_argument("--feature-test", required=True)
     p_rec.add_argument("--output", required=True)
+    p_rec.add_argument("--cache-dir", default="/tmp/feature-cache")
 
     p_ver = sub.add_parser("verify-report")
     p_ver.add_argument("--pytest-exit-code", type=int, required=True)

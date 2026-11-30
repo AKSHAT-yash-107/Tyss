@@ -535,6 +535,62 @@ def test_select_relevant_click_sources_and_docker_nop_enforcement(
     assert dres.test_broken
     assert dres.nop_passed_tests == ["tests.test_x::test_passes"]
     assert captured_cmds
+    assert all("su -s /bin/sh verifier" in cmd[-1] for cmd in captured_cmds)
+
+    # Also verify non-root --network=none execution on reference + mutant stages
+    stage_cmds: list[list[str]] = []
+
+    def _passing_subproc(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        del kwargs
+        stage_cmds.append(cmd)
+        script = cmd[-1]
+        if "__NOP_RC__" in script:
+            junit = (
+                '<?xml version="1.0"?><testsuite>'
+                '<testcase classname="t" name="test_x"><failure/></testcase></testsuite>'
+            )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"__NOP_RC__=1\n__NOP_XML__\n{junit}\n__NOP_LOG__\nfail\n",
+                stderr="",
+            )
+        if "__RC__" in script:
+            junit = (
+                '<?xml version="1.0"?><testsuite>'
+                '<testcase classname="t" name="test_x"/></testsuite>'
+            )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"__RC__=0\n__XML__\n{junit}\n__LOG__\nok\n",
+                stderr="",
+            )
+        junit = (
+            '<?xml version="1.0"?><testsuite>'
+            '<testcase classname="t" name="test_x"><failure/></testcase></testsuite>'
+        )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f"__XML__\n{junit}\n__LOG__\ncaught\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _passing_subproc)
+    full_dres = verify_draft_in_docker(
+        tmp_work_dir=tmp_path / "data" / "draft_tmp" / "y",
+        feature_test_rel="tests/test_y.py",
+        feature_test_code="def test_x():\n    assert False\n",
+        ref_patch_text="diff",
+        alt_patch_text="alt",
+        mutant_patches=[("M1", "R1", "mpatch")],
+        rule_to_tests={"R1": ["test_x"]},
+        expected_feature_count=1,
+        timeout_sec=30.0,
+    )
+    assert full_dres.passed
+    assert len(stage_cmds) == 4  # nop + reference + alternative + 1 mutant
+    for cmd in stage_cmds:
+        assert "--network=none" in cmd
+        assert "su -s /bin/sh verifier" in cmd[-1]
 
 
 def _walk_schema_keys(node: Any) -> set[str]:

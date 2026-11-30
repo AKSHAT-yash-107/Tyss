@@ -7,8 +7,10 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import textwrap
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -182,6 +184,218 @@ def _normalized_sha256(text: str) -> str:
     return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
 
+_DEF_HEADER_FALLBACK_RE = re.compile(r"^\s*(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_BOILERPLATE_DUNDER_RE = re.compile(r"^__[A-Za-z0-9_]+__$")
+
+
+def _walk_ast_definitions(
+    tree: ast.AST,
+    target_lines: set[int] | None = None,
+) -> list[tuple[str, str, str, tuple[str, ...]]]:
+    """Return (kind, name, qualname, ancestor_kinds) for AST class/def/async def nodes."""
+    found: list[tuple[str, str, str, tuple[str, ...]]] = []
+
+    def _visit(node: ast.AST, names: list[str], kinds: list[str]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                kind = (
+                    "class"
+                    if isinstance(child, ast.ClassDef)
+                    else ("async def" if isinstance(child, ast.AsyncFunctionDef) else "def")
+                )
+                qual = ".".join([*names, child.name]) if names else child.name
+                if target_lines is None or child.lineno in target_lines:
+                    found.append((kind, child.name, qual, tuple(kinds)))
+                _visit(child, [*names, child.name], [*kinds, kind])
+            else:
+                _visit(child, names, kinds)
+
+    _visit(tree, [], [])
+    return found
+
+
+def _collect_block_definitions_ast_first(
+    lines: list[str],
+    target_line_indices: set[int],
+) -> tuple[list[tuple[str, str, str, tuple[str, ...]]], set[int]]:
+    """Extract Python definitions via AST when possible, tracking lines handled by AST."""
+    if not lines or not target_line_indices:
+        return [], set()
+
+    joined = textwrap.dedent("\n".join(lines))
+    try:
+        tree = ast.parse(joined)
+        target_one_based = {idx + 1 for idx in target_line_indices}
+        return _walk_ast_definitions(tree, target_one_based), set(target_line_indices)
+    except SyntaxError:
+        pass
+
+    results: list[tuple[str, str, str, tuple[str, ...]]] = []
+    handled: set[int] = set()
+    # Try contiguous targeted chunks (e.g., '+' runs without incomplete outer context).
+    sorted_idx = sorted(target_line_indices)
+    chunks: list[list[int]] = []
+    for idx in sorted_idx:
+        if not chunks or idx != chunks[-1][-1] + 1:
+            chunks.append([idx])
+        else:
+            chunks[-1].append(idx)
+
+    for chunk in chunks:
+        chunk_text = textwrap.dedent("\n".join(lines[i] for i in chunk))
+        parsed_chunk = False
+        for candidate in (chunk_text, f"{chunk_text}\n    pass\n"):
+            try:
+                tree = ast.parse(candidate)
+                # Map chunk 1-based lines cleanly
+                defs = _walk_ast_definitions(tree)
+                for kind, name, qual, kinds in defs:
+                    results.append((kind, name, qual, kinds))
+                handled.update(chunk)
+                parsed_chunk = True
+                break
+            except SyntaxError:
+                continue
+        if not parsed_chunk:
+            for idx in chunk:
+                m = _DEF_HEADER_FALLBACK_RE.match(lines[idx])
+                if m:
+                    raw_kind = " ".join(m.group(1).split())
+                    name = m.group(2)
+                    results.append((raw_kind, name, name, ()))
+            handled.update(chunk)
+
+    return results, handled
+
+
+def extract_added_python_definitions(patch_text: str) -> list[str]:
+    """Extract newly added class/def/async def symbols (including nested) from a unified diff."""
+    lines = patch_text.replace("\r\n", "\n").splitlines()
+    in_py_file = False
+    added_entries: list[tuple[str, str, str, tuple[str, ...]]] = []
+    removed_names: set[str] = set()
+
+    idx = 0
+    n = len(lines)
+    while idx < n:
+        line = lines[idx]
+        if line.startswith("diff --git "):
+            target = line.split(" ")[-1]
+            in_py_file = target.endswith(".py")
+            idx += 1
+            continue
+        if line.startswith("+++ "):
+            path_part = line[4:].split("\t", 1)[0].strip()
+            if path_part != "/dev/null":
+                in_py_file = path_part.endswith(".py")
+            idx += 1
+            continue
+        if line.startswith("--- ") or not line.startswith("@@ "):
+            idx += 1
+            continue
+
+        idx += 1
+        if not in_py_file:
+            continue
+
+        plus_lines: list[str] = []
+        plus_indices: set[int] = set()
+        minus_lines: list[str] = []
+        minus_indices: set[int] = set()
+        while idx < n and not lines[idx].startswith(("@@ ", "diff --git ", "--- ")):
+            cur = lines[idx]
+            if cur == r"\ No newline at end of file":
+                idx += 1
+                continue
+            if cur.startswith("+"):
+                plus_indices.add(len(plus_lines))
+                plus_lines.append(cur[1:])
+            elif cur.startswith("-"):
+                minus_indices.add(len(minus_lines))
+                minus_lines.append(cur[1:])
+            elif cur.startswith(" "):
+                plus_lines.append(cur[1:])
+                minus_lines.append(cur[1:])
+            idx += 1
+
+        if minus_indices:
+            rem_defs, _ = _collect_block_definitions_ast_first(minus_lines, minus_indices)
+            for _kind, name, _qual, _kinds in rem_defs:
+                removed_names.add(name)
+        if plus_indices:
+            add_defs, _ = _collect_block_definitions_ast_first(plus_lines, plus_indices)
+            added_entries.extend(add_defs)
+
+    new_top_classes = {
+        name for kind, name, qual, kinds in added_entries if kind == "class" and not kinds
+    }
+    signatures: list[str] = []
+    for kind, name, qual, kinds in added_entries:
+        if _BOILERPLATE_DUNDER_RE.fullmatch(name):
+            continue
+        if name in removed_names:
+            continue
+        top_ancestor = qual.split(".", 1)[0]
+        if kinds and kinds[0] == "class" and top_ancestor in new_top_classes:
+            # New method/class inside a newly added class: match via qualified path to avoid
+            # false positives on unrelated base classes (e.g., IntRange.convert).
+            if kind == "class":
+                signatures.append(f"{kind} {name}")
+            signatures.append(f"{kind} {qual}")
+        elif kinds:
+            # Nested def/async def/class inside a function or newly added hunk method
+            signatures.append(f"{kind} {qual}")
+            if name != qual:
+                signatures.append(f"{kind} {name}")
+        else:
+            signatures.append(f"{kind} {name}")
+
+    return sorted(set(signatures))
+
+
+def scan_python_source_for_leaks(
+    source: str,
+    forbidden_signatures: list[str],
+    *,
+    is_python_file: bool = True,
+) -> list[str]:
+    """Check source text for leaked solution definitions using AST first, regex fallback."""
+    if not forbidden_signatures:
+        return []
+
+    found_sigs: list[str] = []
+    ast_defs: set[str] = set()
+    parsed_ast = False
+
+    if is_python_file:
+        try:
+            tree = ast.parse(source)
+            parsed_ast = True
+            for kind, name, qual, _kinds in _walk_ast_definitions(tree):
+                ast_defs.add(f"{kind} {name}")
+                ast_defs.add(f"{kind} {qual}")
+        except SyntaxError:
+            parsed_ast = False
+
+    for sig in forbidden_signatures:
+        if parsed_ast:
+            if sig in ast_defs:
+                found_sigs.append(sig)
+            continue
+        # Non-Python or malformed/incomplete Python fallback: match line-anchored def/class headers.
+        parts = sig.rsplit(" ", 1)
+        if len(parts) != 2:
+            continue
+        kind_part, ident_part = parts
+        leaf_name = ident_part.split(".")[-1]
+        kind_regex = r"async\s+def" if kind_part == "async def" else re.escape(kind_part)
+        header_re = re.compile(rf"(?m)^\s*{kind_regex}\s+{re.escape(leaf_name)}\b")
+        if header_re.search(source):
+            found_sigs.append(sig)
+
+    return found_sigs
+
+
 def collect_forbidden_leak_signatures(
     spec_dir: Path,
     task_dir: Path,
@@ -202,20 +416,14 @@ def collect_forbidden_leak_signatures(
     if solve_sh.is_file():
         candidates.append(("solution/solve.sh", solve_sh))
 
-    added_symbols: list[str] = []
-    symbol_re = re.compile(r"^\+((?:class|def)\s+[A-Za-z_][A-Za-z0-9_]*)")
+    added_symbols: set[str] = set()
     for label, path in candidates:
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
         forbidden_hashes[_normalized_sha256(text)] = label
         if label in ("reference_patch", "alternative_patch"):
-            for line in text.splitlines():
-                match = symbol_re.match(line)
-                if match:
-                    sig = match.group(1)
-                    if sig.startswith("class "):
-                        added_symbols.append(sig)
+            added_symbols.update(extract_added_python_definitions(text))
 
     test_src = (spec_dir / spec.feature_test_path).read_text(encoding="utf-8")
     tree = ast.parse(test_src)
@@ -237,7 +445,7 @@ def collect_forbidden_leak_signatures(
             "/solutions",
             "/mutants",
         ],
-        "added_symbols": sorted(set(added_symbols)),
+        "added_symbols": sorted(added_symbols),
         "feature_test_defs": sorted(set(test_defs)),
         "workdir": spec.container.workdir,
         "base_commit": spec.base_commit,
@@ -258,15 +466,58 @@ def check_agent_container_isolation(
     signatures["target_py_rel"] = target_py_rel
 
     probe_py = r"""
+import ast
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 cfg = json.loads(sys.stdin.read())
 leaks = []
+
+def _walk_defs(tree):
+    defs = set()
+    def _visit(node, stack):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                kind = (
+                    "class"
+                    if isinstance(child, ast.ClassDef)
+                    else ("async def" if isinstance(child, ast.AsyncFunctionDef) else "def")
+                )
+                qual = ".".join([*stack, child.name]) if stack else child.name
+                defs.add(f"{kind} {child.name}")
+                defs.add(f"{kind} {qual}")
+                _visit(child, [*stack, child.name])
+            else:
+                _visit(child, stack)
+    _visit(tree, [])
+    return defs
+
+def _scan_text(text, fname, added_symbols):
+    hits = []
+    ast_defs = set()
+    parsed = False
+    if fname.endswith(".py"):
+        try:
+            ast_defs = _walk_defs(ast.parse(text))
+            parsed = True
+        except SyntaxError:
+            parsed = False
+    for sym in added_symbols:
+        if parsed:
+            if sym in ast_defs:
+                hits.append(sym)
+            continue
+        kind_part, ident_part = sym.rsplit(" ", 1)
+        leaf = ident_part.split(".")[-1]
+        kind_re = r"async\s+def" if kind_part == "async def" else re.escape(kind_part)
+        if re.search(rf"(?m)^\s*{kind_re}\s+{re.escape(leaf)}\b", text):
+            hits.append(sym)
+    return hits
 
 for p in cfg["forbidden_paths"]:
     if os.path.exists(p) or os.path.islink(p):
@@ -320,9 +571,8 @@ for root in scan_roots:
             digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
             if digest in forbidden_hashes:
                 leaks.append(f"content_hash_match:{forbidden_hashes[digest]}@{fp}")
-            for sym in added_symbols:
-                if sym in text:
-                    leaks.append(f"solution_symbol_leak:{sym}@{fp}")
+            for sym in _scan_text(text, fname, added_symbols):
+                leaks.append(f"solution_symbol_leak:{sym}@{fp}")
             for td in test_defs:
                 if td in text:
                     leaks.append(f"feature_test_leak:{td}@{fp}")
@@ -352,12 +602,12 @@ def run_verifier_container_with_setup(
     timeout_sec: float = 180.0,
 ) -> ContainerRunOutcome:
     """Mutate a fresh agent workspace inside verifier image and run `/tests/test.sh`."""
-    workdir = spec.container.workdir
-    clean_repo = spec.container.verifier_repo_dir
+    q_workdir = shlex.quote(spec.container.workdir)
+    q_clean = shlex.quote(spec.container.verifier_repo_dir)
     script = (
         "set -eu\n"
-        f"rm -rf {workdir} /logs/verifier\n"
-        f"cp -a {clean_repo} {workdir}\n"
+        f"rm -rf {q_workdir} /logs/verifier\n"
+        f"cp -a {q_clean} {q_workdir}\n"
         "mkdir -p /logs/verifier\n"
         f"{setup_sh}\n"
         "/tests/test.sh >/tmp/test_sh.log 2>&1 || true\n"
@@ -423,7 +673,14 @@ def evaluate_patch_in_verifier(
     workdir = spec.container.workdir
     clean_repo = spec.container.verifier_repo_dir
     dest_file = f"{clean_repo}/{spec.feature_test_dest}"
+    runner_user = spec.container.verifier_runner_user
     _, import_module = derive_target_python_file_and_module(spec)
+    q_workdir = shlex.quote(workdir)
+    q_clean = shlex.quote(clean_repo)
+    q_dest = shlex.quote(dest_file)
+    q_suite = shlex.quote(f"{clean_repo}/{spec.test_suite_path}")
+    q_runner = shlex.quote(runner_user)
+    q_commit = shlex.quote(spec.base_commit)
 
     # Encode patch cleanly via base64 to avoid heredoc collisions inside containers.
     import base64
@@ -431,32 +688,36 @@ def evaluate_patch_in_verifier(
     patch_b64 = base64.b64encode(patch_text.replace("\r\n", "\n").encode("utf-8")).decode("ascii")
     script = (
         "set -eu\n"
-        f"rm -rf {workdir} /logs/verifier\n"
-        f"cp -a {clean_repo} {workdir}\n"
-        "mkdir -p /logs/verifier\n"
+        f"rm -rf {q_workdir} /logs/verifier\n"
+        f"cp -a {q_clean} {q_workdir}\n"
+        "mkdir -p /logs/verifier /tmp/m_work\n"
         f"python -c 'import base64,sys; "
         f'sys.stdout.buffer.write(base64.b64decode("{patch_b64}"))\' '
         "> /tmp/candidate.patch\n"
-        f"git -C {workdir} apply --check /tmp/candidate.patch\n"
-        f"git -C {workdir} apply /tmp/candidate.patch\n"
+        f"git -C {q_workdir} apply --check /tmp/candidate.patch\n"
+        f"git -C {q_workdir} apply /tmp/candidate.patch\n"
         f"python /tests/verify_helpers.py apply-src "
-        f"--workspace {workdir} --clean-repo {clean_repo} "
-        f"--base-commit {spec.base_commit} --temp-index /tmp/m_idx\n"
-        f"python -c 'import {import_module}'\n"
-        f"mkdir -p \"$(dirname '{dest_file}')\"\n"
-        f"cp /tests/feature_test.py {dest_file}\n"
-        f"pytest -c {clean_repo}/pyproject.toml --rootdir={clean_repo} "
-        f"--collect-only -q -o cache_dir=/tmp/m_cache "
-        f"{clean_repo}/{spec.test_suite_path} >/dev/null\n"
+        f"--workspace {q_workdir} --clean-repo {q_clean} "
+        f"--base-commit {q_commit} --temp-index /tmp/m_idx\n"
+        f"chmod -R a+rX,go-w {q_clean}\n"
+        f'mkdir -p "$(dirname {q_dest})"\n'
+        f"cp /tests/feature_test.py {q_dest}\n"
+        f"chmod 644 {q_dest}\n"
+        f"chown -R {q_runner}:{q_runner} /tmp/m_work\n"
+        f'su -s /bin/sh {q_runner} -c "cd {q_clean} && PYTHONDONTWRITEBYTECODE=1 '
+        f"python -c 'import {import_module}' && "
+        f"pytest -c {q_clean}/pyproject.toml --rootdir={q_clean} "
+        f'--collect-only -q -o cache_dir=/tmp/m_work/cache {q_suite} >/dev/null"\n'
         "set +e\n"
-        f"pytest -c {clean_repo}/pyproject.toml --rootdir={clean_repo} "
-        f"-o cache_dir=/tmp/m_cache --junitxml=/tmp/patch_junit.xml "
-        f"{dest_file} >/tmp/m_pytest.log 2>&1\n"
+        f'su -s /bin/sh {q_runner} -c "cd {q_clean} && PYTHONDONTWRITEBYTECODE=1 '
+        f"pytest -c {q_clean}/pyproject.toml --rootdir={q_clean} "
+        f"-o cache_dir=/tmp/m_work/cache --junitxml=/tmp/m_work/patch_junit.xml "
+        f'{q_dest} >/tmp/m_work/m_pytest.log 2>&1"\n'
         "set -e\n"
         "echo __JUNIT_XML__\n"
-        "cat /tmp/patch_junit.xml\n"
+        "if [ -f /tmp/m_work/patch_junit.xml ]; then cat /tmp/m_work/patch_junit.xml; fi\n"
         "printf '\\n__PYTEST_LOG__\\n'\n"
-        "cat /tmp/m_pytest.log\n"
+        "if [ -f /tmp/m_work/m_pytest.log ]; then cat /tmp/m_work/m_pytest.log; fi\n"
     )
     net_flags = ["--network=none"] if spec.container.verifier_network_mode == "no-network" else []
     res = run_command_with_timeout(

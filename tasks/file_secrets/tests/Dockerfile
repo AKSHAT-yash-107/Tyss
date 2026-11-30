@@ -5,38 +5,32 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1001 -s /bin/sh verifier
 
-RUN pip install --no-cache-dir flit-core==3.12.0 pytest==9.2.0
+RUN PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \
+    flit-core==3.12.0 pytest==9.2.0
 
 RUN git clone --depth 1 --branch 8.5.1 https://github.com/pallets/click.git /opt/click-clean \
-    && git -C /opt/click-clean rev-parse HEAD | grep -qx "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1" \
-    && pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/click-clean
+    && git -C /opt/click-clean rev-parse HEAD | grep -qx cf19179e8e2fd54c601378cec9e0d21bb12b6fb1 \
+    && PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \
+        --no-deps --no-build-isolation -e /opt/click-clean
+
+# Run upstream baseline suite before copying any generated feature tests into the image.
+RUN mkdir -p /tmp/baseline-cache \
+    && chown verifier:verifier /tmp/baseline-cache \
+    && chmod -R a+rX,go-w /opt/click-clean \
+    && su -s /bin/sh verifier -c "cd /opt/click-clean && PYTHONDONTWRITEBYTECODE=1 pytest \
+        -c /opt/click-clean/pyproject.toml --rootdir=/opt/click-clean \
+        --junitxml=/tmp/baseline-junit.xml -o cache_dir=/tmp/baseline-cache -q /opt/click-clean/tests" \
+    && mv /tmp/baseline-junit.xml /opt/baseline-junit.xml \
+    && rm -rf /tmp/baseline-cache
 
 COPY test_file_secrets.py /tests/feature_test.py
 COPY verify_helpers.py /tests/verify_helpers.py
 COPY test.sh /tests/test.sh
 
-RUN mkdir -p /tmp/baseline-cache /tmp/feature-cache \
-    && cd /opt/click-clean \
-    && PYTHONDONTWRITEBYTECODE=1 pytest \
-        -c /opt/click-clean/pyproject.toml \
-        --rootdir=/opt/click-clean \
-        --junitxml=/opt/baseline-junit.xml \
-        -o cache_dir=/tmp/baseline-cache \
-        -q /opt/click-clean/tests \
-    && mkdir -p "$(dirname '/opt/click-clean/tests/test_file_secrets.py')" \
-    && cp /tests/feature_test.py /opt/click-clean/tests/test_file_secrets.py \
-    && PYTHONDONTWRITEBYTECODE=1 python /tests/verify_helpers.py record-expected \
-        --repo /opt/click-clean \
-        --feature-test /opt/click-clean/tests/test_file_secrets.py \
-        --output /opt/expected-feature-tests.json \
-    && rm -f /opt/click-clean/tests/test_file_secrets.py \
-    && rm -rf /tmp/baseline-cache /tmp/feature-cache \
-    && chown -R root:root /opt/click-clean /tests \
-        /opt/baseline-junit.xml /opt/expected-feature-tests.json \
+RUN chown -R root:root /opt/click-clean /tests /opt/baseline-junit.xml \
     && chmod -R a+rX,go-w /opt/click-clean \
     && chmod 755 /tests \
     && chmod 755 /tests/test.sh \
-    && chmod 644 /tests/feature_test.py /tests/verify_helpers.py \
-        /opt/baseline-junit.xml /opt/expected-feature-tests.json
+    && chmod 644 /tests/feature_test.py /tests/verify_helpers.py /opt/baseline-junit.xml
 
 WORKDIR /opt/click-clean

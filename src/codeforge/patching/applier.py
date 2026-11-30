@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections.abc import Collection
@@ -380,14 +381,16 @@ def _snapshot_files(root: Path) -> dict[str, bytes]:
     return snapshot
 
 
-def _atomic_write_file(target: Path, content: bytes) -> None:
-    """Write content to a sibling temp file and atomically replace target."""
+def _atomic_write_file(target: Path, content: bytes, *, mode: int | None = None) -> None:
+    """Write content to a sibling temp file, preserve mode if given, and atomically replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".codeforge_patch_")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)
+        if mode is not None:
+            os.chmod(tmp_path, mode)
         os.replace(tmp_path, target)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -553,15 +556,72 @@ class PatchApplier:
                     f"Patch modified unexpected files in staging: {unexpected}"
                 )
 
-            # Commit validated changes from staging to the candidate workspace.
+            # Snapshot original state and validate all destination paths before mutating any file.
+            resolved_targets: dict[str, Path] = {}
+            original_snapshots: dict[Path, tuple[bool, bytes | None, int | None]] = {}
             for rel_path in validation.touched_files:
-                target_file = (resolved_ws / rel_path).resolve()
+                candidate = resolved_ws / rel_path
+                if candidate.is_symlink():
+                    raise PatchSecurityError(f"Target file must not be a symlink: {rel_path}")
+                target_file = candidate.resolve()
                 if not target_file.is_relative_to(resolved_ws):
                     raise PatchSecurityError(f"Target file escapes workspace: {rel_path}")
-                if rel_path in after_snapshot:
-                    _atomic_write_file(target_file, after_snapshot[rel_path])
-                elif target_file.exists():
-                    target_file.unlink()
+                resolved_targets[rel_path] = target_file
+                if target_file.exists():
+                    if not target_file.is_file():
+                        raise PatchApplicationError(
+                            f"Target path exists and is not a regular file: {rel_path}"
+                        )
+                    orig_mode = stat.S_IMODE(target_file.stat().st_mode)
+                    original_snapshots[target_file] = (True, target_file.read_bytes(), orig_mode)
+                else:
+                    original_snapshots[target_file] = (False, None, None)
+
+            # Transactionally commit validated changes from staging to the candidate workspace.
+            mutated_targets: list[Path] = []
+            try:
+                for rel_path in validation.touched_files:
+                    target_file = resolved_targets[rel_path]
+                    if rel_path in after_snapshot:
+                        staged_file = staging_dir / rel_path
+                        staged_mode = stat.S_IMODE(staged_file.stat().st_mode)
+                        orig_existed, _orig_b, orig_mode = original_snapshots[target_file]
+                        final_mode = orig_mode if orig_existed else staged_mode
+                        mutated_targets.append(target_file)
+                        _atomic_write_file(target_file, after_snapshot[rel_path], mode=final_mode)
+                    elif target_file.exists():
+                        mutated_targets.append(target_file)
+                        target_file.unlink()
+            except Exception as apply_exc:
+                rollback_errors: list[str] = []
+                for target_file in reversed(mutated_targets):
+                    orig_existed, orig_bytes, orig_mode = original_snapshots[target_file]
+                    try:
+                        if orig_existed:
+                            assert orig_bytes is not None
+                            _atomic_write_file(target_file, orig_bytes, mode=orig_mode)
+                        else:
+                            target_file.unlink(missing_ok=True)
+                            parent = target_file.parent
+                            while parent != resolved_ws and parent.is_dir():
+                                if any(parent.iterdir()):
+                                    break
+                                parent.rmdir()
+                                parent = parent.parent
+                    except Exception as rb_exc:
+                        rollback_errors.append(f"{target_file}: {rb_exc}")
+
+                if rollback_errors:
+                    raise PatchApplicationError(
+                        f"Multi-file patch transaction failed ({apply_exc}); "
+                        f"rollback failed for {len(rollback_errors)} path(s): "
+                        + "; ".join(rollback_errors)
+                    ) from apply_exc
+                if isinstance(apply_exc, PatchSecurityError):
+                    raise
+                raise PatchApplicationError(
+                    f"Multi-file patch transaction rolled back after failure: {apply_exc}"
+                ) from apply_exc
 
         return PatchApplicationResult(
             applied=True,

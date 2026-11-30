@@ -8,13 +8,19 @@ from rich.console import Console
 
 from codeforge import __version__
 from codeforge.config import get_settings
-from codeforge.factory import build_task, draft_task
+from codeforge.factory import (
+    build_task,
+    draft_task,
+    safe_resolve_child_dir,
+    validate_task_id,
+)
 from codeforge.factory.drafter import (
     DEFAULT_DOCKER_TIMEOUT_SEC,
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MAX_REPAIRS,
     DEFAULT_MAX_TOTAL_TOKENS,
 )
+from codeforge.patching import PatchError
 from codeforge.sandbox import redact_text, validate_all_tasks, validate_task
 from codeforge.services.ai_provider import AIProviderError
 from codeforge.services.gemini_client import GeminiClient
@@ -60,12 +66,22 @@ def build_task_cmd(
     ] = None,
 ) -> None:
     """Build a Harbor task bundle under tasks/<task> from specs/<task>."""
-    result = build_task(
-        root / "specs" / task,
-        root / "tasks" / task,
-        agent_network_mode=agent_network_mode,
-        agent_allowed_hosts=agent_allow_host,
-    )
+    try:
+        clean_task = validate_task_id(task)
+        if "\x00" in str(root) or root.is_symlink():
+            raise ValueError(f"Unsafe or symlinked root directory: {root}")
+        spec_dir = safe_resolve_child_dir(root / "specs", clean_task)
+        output_dir = safe_resolve_child_dir(root / "tasks", clean_task)
+        result = build_task(
+            spec_dir,
+            output_dir,
+            agent_network_mode=agent_network_mode,
+            agent_allowed_hosts=agent_allow_host,
+        )
+    except (ValueError, PatchError, FileNotFoundError, RuntimeError) as exc:
+        err_safe = redact_text(str(exc), project_root=root)
+        console.print(f"[red]Build failed:[/red] {err_safe}")
+        raise typer.Exit(code=2) from exc
     sha_prefix = (result.validation.reference_patch_sha256 or "")[:12]
     console.print(
         f"Built {result.spec.task_name} -> {result.output_dir} "
@@ -141,8 +157,9 @@ def validate_cmd(
 
     assert task is not None
     try:
+        clean_task = validate_task_id(task)
         report, report_path = validate_task(
-            task,
+            clean_task,
             root=root,
             output_dir=output_dir,
             repeat=repeat,

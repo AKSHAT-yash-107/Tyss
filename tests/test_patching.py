@@ -392,3 +392,129 @@ def test_empty_patch_behavior(tmp_path: Path) -> None:
 
     with pytest.raises(PatchValidationError):
         applier.apply_patch_for_fixture(loaded, ws, "", allow_empty=False)
+
+
+def test_multi_file_patch_rolls_back_modifications_creations_and_deletions_on_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    import codeforge.patching.applier as applier_mod
+
+    ws = tmp_path / "ws"
+    (ws / "src" / "pkg").mkdir(parents=True)
+    mod_file = ws / "src" / "pkg" / "a.py"
+    del_file = ws / "src" / "pkg" / "old.py"
+    fail_file = ws / "src" / "pkg" / "z_target.py"
+    mod_file.write_bytes(b"VAL = 1\n")
+    del_file.write_bytes(b"LEGACY = True\n")
+    fail_file.write_bytes(b"FAIL_TARGET = 0\n")
+    orig_mode = stat.S_IMODE(mod_file.stat().st_mode)
+    before = _snapshot_hashes(ws)
+
+    multi_patch = (
+        "--- a/src/pkg/a.py\n"
+        "+++ b/src/pkg/a.py\n"
+        "@@ -1 +1 @@\n"
+        "-VAL = 1\n"
+        "+VAL = 2\n"
+        "--- /dev/null\n"
+        "+++ b/src/pkg/sub/new_mod.py\n"
+        "@@ -0,0 +1 @@\n"
+        "+CREATED = True\n"
+        "--- a/src/pkg/old.py\n"
+        "+++ /dev/null\n"
+        "@@ -1 +0,0 @@\n"
+        "-LEGACY = True\n"
+        "--- a/src/pkg/z_target.py\n"
+        "+++ b/src/pkg/z_target.py\n"
+        "@@ -1 +1 @@\n"
+        "-FAIL_TARGET = 0\n"
+        "+FAIL_TARGET = 9\n"
+    )
+
+    real_atomic_write = applier_mod._atomic_write_file
+
+    def _inject_write_failure(target: Path, content: bytes, *, mode: int | None = None) -> None:
+        if target == fail_file.resolve() and b"FAIL_TARGET = 9" in content:
+            raise OSError("injected disk full on z_target.py")
+        real_atomic_write(target, content, mode=mode)
+
+    monkeypatch.setattr(applier_mod, "_atomic_write_file", _inject_write_failure)
+    applier = PatchApplier()
+    with pytest.raises(PatchApplicationError, match="rolled back") as exc_info:
+        applier.apply_patch(
+            ws,
+            multi_patch,
+            allowed_files=(
+                "src/pkg/a.py",
+                "src/pkg/sub/new_mod.py",
+                "src/pkg/old.py",
+                "src/pkg/z_target.py",
+            ),
+        )
+
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert "injected disk full" in str(exc_info.value.__cause__)
+    assert _snapshot_hashes(ws) == before
+    assert stat.S_IMODE(mod_file.stat().st_mode) == orig_mode
+    assert not (ws / "src" / "pkg" / "sub").exists()
+
+
+def test_multi_file_patch_rolls_back_on_unlink_failure_and_reports_rollback_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import codeforge.patching.applier as applier_mod
+
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    f_mod = ws / "src" / "a.py"
+    f_del = ws / "src" / "b.py"
+    f_mod.write_bytes(b"X = 10\n")
+    f_del.write_bytes(b"Y = 20\n")
+    before = _snapshot_hashes(ws)
+
+    patch = (
+        "--- a/src/a.py\n"
+        "+++ b/src/a.py\n"
+        "@@ -1 +1 @@\n"
+        "-X = 10\n"
+        "+X = 99\n"
+        "--- a/src/b.py\n"
+        "+++ /dev/null\n"
+        "@@ -1 +0,0 @@\n"
+        "-Y = 20\n"
+    )
+
+    orig_unlink = Path.unlink
+
+    def _inject_unlink_err(self: Path, missing_ok: bool = False) -> None:
+        if self == f_del.resolve():
+            raise PermissionError("injected unlink denied")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _inject_unlink_err)
+    applier = PatchApplier()
+    with pytest.raises(PatchApplicationError, match="rolled back") as unlink_exc:
+        applier.apply_patch(ws, patch, allowed_files=("src/a.py", "src/b.py"))
+
+    assert isinstance(unlink_exc.value.__cause__, PermissionError)
+    assert _snapshot_hashes(ws) == before
+
+    # Failure during rollback itself must be explicitly reported while preserving original cause.
+    real_atomic_write = applier_mod._atomic_write_file
+
+    def _fail_both_unlink_and_rollback_write(
+        target: Path, content: bytes, *, mode: int | None = None
+    ) -> None:
+        if target == f_mod.resolve() and b"X = 10" in content:
+            raise OSError("injected rollback write failure")
+        real_atomic_write(target, content, mode=mode)
+
+    monkeypatch.setattr(applier_mod, "_atomic_write_file", _fail_both_unlink_and_rollback_write)
+    with pytest.raises(PatchApplicationError, match="rollback failed") as rb_exc:
+        applier.apply_patch(ws, patch, allowed_files=("src/a.py", "src/b.py"))
+
+    assert isinstance(rb_exc.value.__cause__, PermissionError)
+    assert "injected rollback write failure" in str(rb_exc.value)
+    assert "a.py" in str(rb_exc.value)

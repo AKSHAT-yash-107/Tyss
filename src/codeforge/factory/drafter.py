@@ -6,6 +6,7 @@ import asyncio
 import difflib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import uuid
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from codeforge.factory.spec_validator import (
     analyze_feature_tests,
+    format_toml_scalar,
     render_instruction_md,
     validate_task_spec,
 )
@@ -84,25 +86,7 @@ def validate_draft_area(area: str) -> str:
 
 def _escape_toml_string(value: str) -> str:
     """Escape arbitrary model text into a safe single-line TOML basic string."""
-    out: list[str] = ['"']
-    for ch in value:
-        code = ord(ch)
-        if ch == "\\":
-            out.append("\\\\")
-        elif ch == '"':
-            out.append('\\"')
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif code < 0x20 or code == 0x7F:
-            out.append(f"\\u{code:04x}")
-        else:
-            out.append(ch)
-    out.append('"')
-    return "".join(out)
+    return format_toml_scalar(value)
 
 
 def _sanitize_markdown_text(value: str) -> str:
@@ -380,7 +364,11 @@ def _render_draft_spec_toml(
             ]
         )
 
-    return "\n".join(lines).rstrip() + "\n"
+    rendered = "\n".join(lines).rstrip() + "\n"
+    import tomllib
+
+    tomllib.loads(rendered)
+    return rendered
 
 
 @dataclass(frozen=True)
@@ -437,23 +425,35 @@ def verify_draft_in_docker(
 
     feat_b64 = _b64(feature_test_code)
     ref_b64 = _b64(ref_patch_text)
+    q_feat_rel = shlex.quote(feature_test_rel)
+    dest_in_repo = f"/tmp/draft_repo/{feature_test_rel}"
+    q_dest = shlex.quote(dest_in_repo)
 
-    # 1. Nop check at base commit: ALL feature tests must fail/error; passing at base -> reject!
+    # 1. Nop check at base commit: ALL feature tests must fail/error as non-root user.
     nop_script = (
         "set -eu\n"
-        f"DEST=/opt/click-clean/{feature_test_rel}\n"
+        "cp -a /opt/click-clean /tmp/draft_repo\n"
+        "mkdir -p /tmp/draft_work\n"
+        f"DEST={q_dest}\n"
         'mkdir -p "$(dirname "$DEST")"\n'
         f'python -c \'import base64,pathlib; pathlib.Path("\'"$DEST"\'").write_bytes('
         f'base64.b64decode("{feat_b64}"))\'\n'
+        "chown -R verifier:verifier /tmp/draft_repo /tmp/draft_work\n"
+        'chmod 644 "$DEST"\n'
         "set +e\n"
-        "pytest -c /opt/click-clean/pyproject.toml --rootdir=/opt/click-clean "
-        '-o cache_dir=/tmp/nop_cache --junitxml=/tmp/nop.xml "$DEST" >/tmp/nop.log 2>&1\n'
+        "su -s /bin/sh verifier -c '"
+        "cd /tmp/draft_repo && "
+        "PYTHONPATH=/tmp/draft_repo/src PYTHONDONTWRITEBYTECODE=1 "
+        "pytest -c /tmp/draft_repo/pyproject.toml --rootdir=/tmp/draft_repo "
+        "-o cache_dir=/tmp/draft_work/nop_cache --junitxml=/tmp/draft_work/nop.xml "
+        f"/tmp/draft_repo/{q_feat_rel} >/tmp/draft_work/nop.log 2>&1'\n"
         "RC=$?\n"
         "set -e\n"
         "echo __NOP_RC__=$RC\n"
-        "if [ -f /tmp/nop.xml ]; then echo __NOP_XML__; cat /tmp/nop.xml; fi\n"
+        "if [ -f /tmp/draft_work/nop.xml ]; then "
+        "echo __NOP_XML__; cat /tmp/draft_work/nop.xml; fi\n"
         "printf '\\n__NOP_LOG__\\n'\n"
-        "cat /tmp/nop.log\n"
+        "if [ -f /tmp/draft_work/nop.log ]; then cat /tmp/draft_work/nop.log; fi\n"
     )
     try:
         nop_proc = subprocess.run(
@@ -513,27 +513,36 @@ def verify_draft_in_docker(
             logs=nop_logs,
         )
 
-    # 2. Reference patch check inside --network=none container (imports, feature tests, baseline)
+    # 2. Reference patch check inside --network=none container executed as non-root user
     def _run_patch_suite(patch_b64: str, label: str) -> tuple[bool, list[str], str]:
         script = (
             "set -eu\n"
+            "cp -a /opt/click-clean /tmp/draft_repo\n"
+            "mkdir -p /tmp/draft_work\n"
             "python -c 'import base64,sys; "
             f'sys.stdout.buffer.write(base64.b64decode("{patch_b64}"))\' '
-            "| git -C /opt/click-clean apply --binary --whitespace=nowarn -\n"
-            f"DEST=/opt/click-clean/{feature_test_rel}\n"
+            "| git -C /tmp/draft_repo apply --binary --whitespace=nowarn -\n"
+            f"DEST={q_dest}\n"
             'mkdir -p "$(dirname "$DEST")"\n'
             f'python -c \'import base64,pathlib; pathlib.Path("\'"$DEST"\'").write_bytes('
             f'base64.b64decode("{feat_b64}"))\'\n'
+            "chown -R verifier:verifier /tmp/draft_repo /tmp/draft_work\n"
+            'chmod 644 "$DEST"\n'
             "set +e\n"
-            "pytest -c /opt/click-clean/pyproject.toml --rootdir=/opt/click-clean "
-            "-o cache_dir=/tmp/p_cache --junitxml=/tmp/ref_feat.xml -q "
-            '"$DEST" /opt/click-clean/tests/test_imports.py >/tmp/p.log 2>&1\n'
+            "su -s /bin/sh verifier -c '"
+            "cd /tmp/draft_repo && "
+            "PYTHONPATH=/tmp/draft_repo/src PYTHONDONTWRITEBYTECODE=1 "
+            "pytest -c /tmp/draft_repo/pyproject.toml --rootdir=/tmp/draft_repo "
+            "-o cache_dir=/tmp/draft_work/p_cache --junitxml=/tmp/draft_work/ref_feat.xml -q "
+            f"/tmp/draft_repo/{q_feat_rel} /tmp/draft_repo/tests/test_imports.py "
+            ">/tmp/draft_work/p.log 2>&1'\n"
             "RC=$?\n"
             "set -e\n"
             "echo __RC__=$RC\n"
-            "if [ -f /tmp/ref_feat.xml ]; then echo __XML__; cat /tmp/ref_feat.xml; fi\n"
+            "if [ -f /tmp/draft_work/ref_feat.xml ]; then echo __XML__; "
+            "cat /tmp/draft_work/ref_feat.xml; fi\n"
             "printf '\\n__LOG__\\n'\n"
-            "cat /tmp/p.log\n"
+            "if [ -f /tmp/draft_work/p.log ]; then cat /tmp/draft_work/p.log; fi\n"
         )
         try:
             proc = subprocess.run(
@@ -586,28 +595,39 @@ def verify_draft_in_docker(
                 logs=f"{ref_logs}\n{alt_logs}",
             )
 
-    # 3. Mutant checks inside --network=none container
+    # 3. Mutant checks inside --network=none container executed as non-root user
     all_logs = [ref_logs]
     for mutant_id, rule_id, m_patch in mutant_patches:
         m_b64 = _b64(m_patch)
         m_script = (
             "set -eu\n"
+            "cp -a /opt/click-clean /tmp/draft_repo\n"
+            "mkdir -p /tmp/draft_work\n"
             "python -c 'import base64,sys; "
             f'sys.stdout.buffer.write(base64.b64decode("{m_b64}"))\' '
-            "| git -C /opt/click-clean apply --binary --whitespace=nowarn -\n"
-            f"DEST=/opt/click-clean/{feature_test_rel}\n"
+            "| git -C /tmp/draft_repo apply --binary --whitespace=nowarn -\n"
+            f"DEST={q_dest}\n"
             'mkdir -p "$(dirname "$DEST")"\n'
             f'python -c \'import base64,pathlib; pathlib.Path("\'"$DEST"\'").write_bytes('
             f'base64.b64decode("{feat_b64}"))\'\n'
-            "python -c 'import click'\n"
+            "chown -R verifier:verifier /tmp/draft_repo /tmp/draft_work\n"
+            'chmod 644 "$DEST"\n'
+            "su -s /bin/sh verifier -c '"
+            "cd /tmp/draft_repo && "
+            "PYTHONPATH=/tmp/draft_repo/src PYTHONDONTWRITEBYTECODE=1 "
+            'python -c "import click"\'\n'
             "set +e\n"
-            "pytest -c /opt/click-clean/pyproject.toml --rootdir=/opt/click-clean "
-            '-o cache_dir=/tmp/m_cache --junitxml=/tmp/m.xml -q "$DEST" >/tmp/m.log 2>&1\n'
+            "su -s /bin/sh verifier -c '"
+            "cd /tmp/draft_repo && "
+            "PYTHONPATH=/tmp/draft_repo/src PYTHONDONTWRITEBYTECODE=1 "
+            "pytest -c /tmp/draft_repo/pyproject.toml --rootdir=/tmp/draft_repo "
+            "-o cache_dir=/tmp/draft_work/m_cache --junitxml=/tmp/draft_work/m.xml -q "
+            f"/tmp/draft_repo/{q_feat_rel} >/tmp/draft_work/m.log 2>&1'\n"
             "set -e\n"
             "echo __XML__\n"
-            "cat /tmp/m.xml\n"
+            "if [ -f /tmp/draft_work/m.xml ]; then cat /tmp/draft_work/m.xml; fi\n"
             "printf '\\n__LOG__\\n'\n"
-            "cat /tmp/m.log\n"
+            "if [ -f /tmp/draft_work/m.log ]; then cat /tmp/draft_work/m.log; fi\n"
         )
         try:
             m_proc = subprocess.run(

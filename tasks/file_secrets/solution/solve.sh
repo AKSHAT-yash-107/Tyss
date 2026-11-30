@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-git -C "/workspace" apply --whitespace=nowarn - <<'__CODEFORGE_REFERENCE_PATCH__'
+git -C /workspace apply --whitespace=nowarn - <<'__CODEFORGE_REFERENCE_PATCH__'
 diff --git a/src/click/core.py b/src/click/core.py
 index e4b6b57..0ff6283 100644
 --- a/src/click/core.py

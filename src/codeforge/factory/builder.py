@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
+import shlex
 import subprocess
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from codeforge.config import get_settings
 from codeforge.factory.spec_validator import (
+    dumps_toml,
     render_instruction_md,
+    safe_remove_tree,
+    safe_resolve_within,
     validate_task_spec,
 )
 from codeforge.schemas import TaskContainerConfig, TaskSpec, ValidationResult
@@ -38,89 +42,98 @@ def _write_lf_utf8(path: Path, content: str) -> Path:
     return path
 
 
-def _format_toml_str_list(values: list[str]) -> str:
-    return "[" + ", ".join(f'"{v}"' for v in values) + "]"
-
-
 def _render_task_toml(spec: TaskSpec, patch_sha256: str) -> str:
     container = spec.container
-    keywords = ", ".join(f'"{k}"' for k in spec.keywords)
-    license_line = f'license = "{spec.license}"\n' if spec.license else ""
-    agent_allowlist_line = (
-        f"allowed_hosts = {_format_toml_str_list(container.agent_allowed_hosts)}\n"
-        if container.agent_network_mode == "allowlist"
-        else ""
+    timeout_val = float(round(container.timeout_sec, 1))
+    metadata_tbl: dict[str, object] = {
+        "repo": spec.repo,
+        "repo_url": str(spec.repo_url).removesuffix(".git"),
+    }
+    if spec.license:
+        metadata_tbl["license"] = spec.license
+    metadata_tbl.update(
+        {
+            "base_version": spec.base_version,
+            "base_commit": spec.base_commit,
+            "feature": spec.feature,
+            "reference_patch_sha256": patch_sha256,
+        }
     )
 
-    return (
-        'version = "1.0"\n'
-        f'artifacts = ["{container.workdir}"]\n'
-        "\n"
-        "[task]\n"
-        f'name = "{spec.task_name}"\n'
-        f'version = "{spec.version}"\n'
-        f'description = "{spec.description}"\n'
-        f"keywords = [{keywords}]\n"
-        "\n"
-        "[metadata]\n"
-        f'repo = "{spec.repo}"\n'
-        f'repo_url = "{str(spec.repo_url).removesuffix(".git")}"\n'
-        f"{license_line}"
-        f'base_version = "{spec.base_version}"\n'
-        f'base_commit = "{spec.base_commit}"\n'
-        f'feature = "{spec.feature}"\n'
-        f'reference_patch_sha256 = "{patch_sha256}"\n'
-        "\n"
-        "[agent]\n"
-        f"timeout_sec = {container.timeout_sec:.1f}\n"
-        f'user = "{container.agent_user}"\n'
-        f'network_mode = "{container.agent_network_mode}"\n'
-        f"{agent_allowlist_line}"
-        "\n"
-        "[environment]\n"
-        f"build_timeout_sec = {container.timeout_sec:.1f}\n"
-        f"cpus = {container.cpus}\n"
-        f"memory_mb = {container.memory_mb}\n"
-        f"storage_mb = {container.storage_mb}\n"
-        f'workdir = "{container.workdir}"\n'
-        f'network_mode = "{container.agent_network_mode}"\n'
-        f"{agent_allowlist_line}"
-        "\n"
-        "[verifier]\n"
-        f"timeout_sec = {container.timeout_sec:.1f}\n"
-        'environment_mode = "separate"\n'
-        "\n"
-        "[verifier.environment]\n"
-        f"build_timeout_sec = {container.timeout_sec:.1f}\n"
-        f"cpus = {container.cpus}\n"
-        f"memory_mb = {container.memory_mb}\n"
-        f"storage_mb = {container.storage_mb}\n"
-        f'network_mode = "{container.verifier_network_mode}"\n'
-    )
+    agent_tbl: dict[str, object] = {
+        "timeout_sec": timeout_val,
+        "user": container.agent_user,
+        "network_mode": container.agent_network_mode,
+    }
+    env_tbl: dict[str, object] = {
+        "build_timeout_sec": timeout_val,
+        "cpus": container.cpus,
+        "memory_mb": container.memory_mb,
+        "storage_mb": container.storage_mb,
+        "workdir": container.workdir,
+        "network_mode": container.agent_network_mode,
+    }
+    if container.agent_network_mode == "allowlist":
+        hosts = list(container.agent_allowed_hosts)
+        agent_tbl["allowed_hosts"] = hosts
+        env_tbl["allowed_hosts"] = hosts
+
+    doc: dict[str, object] = {
+        "version": "1.0",
+        "artifacts": [container.workdir],
+        "task": {
+            "name": spec.task_name,
+            "version": spec.version,
+            "description": spec.description,
+            "keywords": list(spec.keywords),
+        },
+        "metadata": metadata_tbl,
+        "agent": agent_tbl,
+        "environment": env_tbl,
+        "verifier": {
+            "timeout_sec": timeout_val,
+            "environment_mode": "separate",
+            "environment": {
+                "build_timeout_sec": timeout_val,
+                "cpus": container.cpus,
+                "memory_mb": container.memory_mb,
+                "storage_mb": container.storage_mb,
+                "network_mode": container.verifier_network_mode,
+            },
+        },
+    }
+    return dumps_toml(doc)
 
 
 def _format_apt_packages(spec: TaskSpec) -> str:
     pkgs = ["git", "ca-certificates", *spec.container.apt_packages]
-    return " ".join(dict.fromkeys(pkgs))
+    return " ".join(shlex.quote(pkg) for pkg in dict.fromkeys(pkgs))
 
 
 def _render_environment_dockerfile(spec: TaskSpec) -> str:
     c = spec.container
     apt_pkgs = _format_apt_packages(spec)
+    q_user = shlex.quote(c.agent_user)
+    q_workdir = shlex.quote(c.workdir)
+    q_base_ver = shlex.quote(spec.base_version)
+    q_repo_url = shlex.quote(str(spec.repo_url))
+    q_commit = shlex.quote(spec.base_commit)
 
     return f"""FROM {c.base_image}
 
 RUN apt-get update \\
     && apt-get install -y --no-install-recommends {apt_pkgs} \\
     && rm -rf /var/lib/apt/lists/* \\
-    && useradd -m -u 1000 -s /bin/bash {c.agent_user}
+    && useradd -m -u 1000 -s /bin/bash {q_user}
 
-RUN pip install --no-cache-dir flit-core=={c.flit_core_version} pytest=={c.pytest_version}
+RUN PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \\
+    flit-core=={c.flit_core_version} pytest=={c.pytest_version}
 
-RUN git clone --depth 1 --branch {spec.base_version} {spec.repo_url} {c.workdir} \\
-    && git -C {c.workdir} rev-parse HEAD | grep -qx "{spec.base_commit}" \\
-    && pip install --no-cache-dir --no-deps --no-build-isolation -e {c.workdir} \\
-    && chown -R {c.agent_user}:{c.agent_user} {c.workdir}
+RUN git clone --depth 1 --branch {q_base_ver} {q_repo_url} {q_workdir} \\
+    && git -C {q_workdir} rev-parse HEAD | grep -qx {q_commit} \\
+    && PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \\
+        --no-deps --no-build-isolation -e {q_workdir} \\
+    && chown -R {q_user}:{q_user} {q_workdir}
 
 USER {c.agent_user}
 WORKDIR {c.workdir}
@@ -129,12 +142,15 @@ WORKDIR {c.workdir}
 
 def _render_solve_sh(workdir: str, patch_text: str) -> str:
     stripped_patch = patch_text.rstrip("\n")
+    delimiter = "__CODEFORGE_REFERENCE_PATCH__"
+    while delimiter in stripped_patch:
+        delimiter += "_END"
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
-git -C "{workdir}" apply --whitespace=nowarn - <<'__CODEFORGE_REFERENCE_PATCH__'
+git -C {shlex.quote(workdir)} apply --whitespace=nowarn - <<'{delimiter}'
 {stripped_patch}
-__CODEFORGE_REFERENCE_PATCH__
+{delimiter}
 """
 
 
@@ -142,48 +158,48 @@ def _render_verifier_dockerfile(spec: TaskSpec, feature_test_filename: str) -> s
     c = spec.container
     apt_pkgs = _format_apt_packages(spec)
     test_suite = f"{c.verifier_repo_dir}/{spec.test_suite_path}"
-    dest_file = f"{c.verifier_repo_dir}/{spec.feature_test_dest}"
+    q_repo = shlex.quote(c.verifier_repo_dir)
+    q_suite = shlex.quote(test_suite)
+    q_user = shlex.quote(c.verifier_runner_user)
+
+    q_base_ver = shlex.quote(spec.base_version)
+    q_repo_url = shlex.quote(str(spec.repo_url))
+    q_commit = shlex.quote(spec.base_commit)
 
     return f"""FROM {c.base_image}
 
 RUN apt-get update \\
     && apt-get install -y --no-install-recommends {apt_pkgs} \\
     && rm -rf /var/lib/apt/lists/* \\
-    && useradd -m -u 1001 -s /bin/sh {c.verifier_runner_user}
+    && useradd -m -u 1001 -s /bin/sh {q_user}
 
-RUN pip install --no-cache-dir flit-core=={c.flit_core_version} pytest=={c.pytest_version}
+RUN PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \\
+    flit-core=={c.flit_core_version} pytest=={c.pytest_version}
 
-RUN git clone --depth 1 --branch {spec.base_version} {spec.repo_url} {c.verifier_repo_dir} \\
-    && git -C {c.verifier_repo_dir} rev-parse HEAD | grep -qx "{spec.base_commit}" \\
-    && pip install --no-cache-dir --no-deps --no-build-isolation -e {c.verifier_repo_dir}
+RUN git clone --depth 1 --branch {q_base_ver} {q_repo_url} {q_repo} \\
+    && git -C {q_repo} rev-parse HEAD | grep -qx {q_commit} \\
+    && PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \\
+        --no-deps --no-build-isolation -e {q_repo}
+
+# Run upstream baseline suite before copying any generated feature tests into the image.
+RUN mkdir -p /tmp/baseline-cache \\
+    && chown {q_user}:{q_user} /tmp/baseline-cache \\
+    && chmod -R a+rX,go-w {q_repo} \\
+    && su -s /bin/sh {q_user} -c "cd {q_repo} && PYTHONDONTWRITEBYTECODE=1 pytest \\
+        -c {q_repo}/pyproject.toml --rootdir={q_repo} \\
+        --junitxml=/tmp/baseline-junit.xml -o cache_dir=/tmp/baseline-cache -q {q_suite}" \\
+    && mv /tmp/baseline-junit.xml /opt/baseline-junit.xml \\
+    && rm -rf /tmp/baseline-cache
 
 COPY {feature_test_filename} /tests/feature_test.py
 COPY verify_helpers.py /tests/verify_helpers.py
 COPY test.sh /tests/test.sh
 
-RUN mkdir -p /tmp/baseline-cache /tmp/feature-cache \\
-    && cd {c.verifier_repo_dir} \\
-    && PYTHONDONTWRITEBYTECODE=1 pytest \\
-        -c {c.verifier_repo_dir}/pyproject.toml \\
-        --rootdir={c.verifier_repo_dir} \\
-        --junitxml=/opt/baseline-junit.xml \\
-        -o cache_dir=/tmp/baseline-cache \\
-        -q {test_suite} \\
-    && mkdir -p "$(dirname '{dest_file}')" \\
-    && cp /tests/feature_test.py {dest_file} \\
-    && PYTHONDONTWRITEBYTECODE=1 python /tests/verify_helpers.py record-expected \\
-        --repo {c.verifier_repo_dir} \\
-        --feature-test {dest_file} \\
-        --output /opt/expected-feature-tests.json \\
-    && rm -f {dest_file} \\
-    && rm -rf /tmp/baseline-cache /tmp/feature-cache \\
-    && chown -R root:root {c.verifier_repo_dir} /tests \\
-        /opt/baseline-junit.xml /opt/expected-feature-tests.json \\
-    && chmod -R a+rX,go-w {c.verifier_repo_dir} \\
+RUN chown -R root:root {q_repo} /tests /opt/baseline-junit.xml \\
+    && chmod -R a+rX,go-w {q_repo} \\
     && chmod 755 /tests \\
     && chmod 755 /tests/test.sh \\
-    && chmod 644 /tests/feature_test.py /tests/verify_helpers.py \\
-        /opt/baseline-junit.xml /opt/expected-feature-tests.json
+    && chmod 644 /tests/feature_test.py /tests/verify_helpers.py /opt/baseline-junit.xml
 
 WORKDIR {c.verifier_repo_dir}
 """
@@ -397,6 +413,7 @@ def _ast_expected_func_counts(feature_test: Path) -> dict[str, int]:
 def cmd_record_expected(args: argparse.Namespace) -> int:
     feature_path = Path(args.feature_test)
     ast_counts = _ast_expected_func_counts(feature_path)
+    cache_dir = getattr(args, "cache_dir", "/tmp/feature-cache")
     proc = subprocess.run(
         [
             sys.executable,
@@ -408,7 +425,7 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
             "--collect-only",
             "-q",
             "-o",
-            "cache_dir=/tmp/feature-cache",
+            f"cache_dir={cache_dir}",
             str(feature_path),
         ],
         capture_output=True,
@@ -691,6 +708,7 @@ def main() -> int:
     p_rec.add_argument("--repo", required=True)
     p_rec.add_argument("--feature-test", required=True)
     p_rec.add_argument("--output", required=True)
+    p_rec.add_argument("--cache-dir", default="/tmp/feature-cache")
 
     p_ver = sub.add_parser("verify-report")
     p_ver.add_argument("--pytest-exit-code", type=int, required=True)
@@ -727,6 +745,12 @@ def _render_test_sh(spec: TaskSpec) -> str:
     c = spec.container
     test_suite = f"{c.verifier_repo_dir}/{spec.test_suite_path}"
     dest_file = f"{c.verifier_repo_dir}/{spec.feature_test_dest}"
+    q_repo = shlex.quote(c.verifier_repo_dir)
+    q_dest = shlex.quote(dest_file)
+    q_suite = shlex.quote(test_suite)
+    q_user = shlex.quote(c.verifier_runner_user)
+    q_workdir = shlex.quote(c.workdir)
+    q_commit = shlex.quote(spec.base_commit)
 
     return f"""#!/usr/bin/env bash
 set -uo pipefail
@@ -742,37 +766,59 @@ TMP_INDEX="$TMP_RUN/git-index"
 PYTEST_WORK="$(mktemp -d)"
 PYTEST_REPORT_DIR="$PYTEST_WORK/report"
 PYTEST_CACHE_DIR="$PYTEST_WORK/cache"
+PYTEST_FEATURE_CACHE_DIR="$PYTEST_WORK/feature-cache"
 PYTEST_BASETEMP="$PYTEST_WORK/basetemp"
 PYTEST_TMPDIR="$PYTEST_WORK/tmp"
+EXPECTED_FEATURE_FILE="$PYTEST_WORK/expected-feature-tests.json"
 
 cleanup() {{
     rm -rf "$TMP_RUN" "$PYTEST_WORK"
 }}
 trap cleanup EXIT
 
+mkdir -p "$PYTEST_REPORT_DIR" "$PYTEST_CACHE_DIR" "$PYTEST_FEATURE_CACHE_DIR" "$PYTEST_TMPDIR"
+chown -R {q_user}:{q_user} "$PYTEST_WORK"
+chmod 700 "$PYTEST_WORK"
+
+# Collect untrusted feature tests as non-root on clean repo BEFORE applying agent src changes.
+mkdir -p "$(dirname {q_dest})"
+cp /tests/feature_test.py {q_dest}
+chmod 644 {q_dest}
+chmod -R a+rX,go-w {q_repo}
+
+if ! su -s /bin/sh {q_user} -c "cd {q_repo} \\
+    && PYTHONDONTWRITEBYTECODE=1 TMPDIR='$PYTEST_TMPDIR' \\
+    python /tests/verify_helpers.py record-expected \\
+    --repo {q_repo} \\
+    --feature-test {q_dest} \\
+    --cache-dir '$PYTEST_FEATURE_CACHE_DIR' \\
+    --output '$EXPECTED_FEATURE_FILE'"; then
+    rm -f {q_dest}
+    echo "0" > "$REWARD_FILE"
+    exit 0
+fi
+rm -f {q_dest}
+
 if ! python /tests/verify_helpers.py apply-src \\
-    --workspace "{c.workdir}" \\
-    --clean-repo "{c.verifier_repo_dir}" \\
-    --base-commit "{spec.base_commit}" \\
+    --workspace {q_workdir} \\
+    --clean-repo {q_repo} \\
+    --base-commit {q_commit} \\
     --temp-index "$TMP_INDEX"; then
     echo "0" > "$REWARD_FILE"
     exit 0
 fi
 
-mkdir -p "$(dirname '{dest_file}')"
-cp /tests/feature_test.py "{dest_file}"
-chmod 644 "{dest_file}"
-
-mkdir -p "$PYTEST_REPORT_DIR" "$PYTEST_CACHE_DIR" "$PYTEST_TMPDIR"
-chown -R {c.verifier_runner_user}:{c.verifier_runner_user} "$PYTEST_WORK"
-chmod 700 "$PYTEST_WORK"
+mkdir -p "$(dirname {q_dest})"
+cp /tests/feature_test.py {q_dest}
+chmod 644 {q_dest}
+chmod -R a+rX,go-w {q_repo}
 
 set +e
-su -s /bin/sh {c.verifier_runner_user} -c "cd '{c.verifier_repo_dir}' \\
+su -s /bin/sh {q_user} -c "cd {q_repo} \\
     && PYTHONDONTWRITEBYTECODE=1 TMPDIR='$PYTEST_TMPDIR' \\
-    pytest -c '{c.verifier_repo_dir}/pyproject.toml' --rootdir='{c.verifier_repo_dir}' \\
+    pytest -c {q_repo}/pyproject.toml --rootdir={q_repo} \\
     -o 'cache_dir=$PYTEST_CACHE_DIR' --basetemp='$PYTEST_BASETEMP' \\
-    --junitxml='$PYTEST_REPORT_DIR/junit.xml' '{test_suite}'"
+    --junitxml='$PYTEST_REPORT_DIR/junit.xml' {q_suite}"
 PYTEST_EC=$?
 set -e
 
@@ -785,7 +831,7 @@ fi
 if python /tests/verify_helpers.py verify-report \\
     --pytest-exit-code "$PYTEST_EC" \\
     --baseline-junit /opt/baseline-junit.xml \\
-    --expected-feature /opt/expected-feature-tests.json \\
+    --expected-feature "$EXPECTED_FEATURE_FILE" \\
     --actual-junit "$PYTEST_REPORT_DIR/junit.xml"; then
     echo "1" > "$REWARD_FILE"
 else
@@ -872,7 +918,8 @@ def _extract_verifier_test_lists(
     tests_dir: Path,
     ref_patch_text: str,
 ) -> dict[str, object]:
-    image_tag = f"codeforge-{spec.feature}-verifier-export:latest".lower().replace("_", "-")
+    safe_feat = spec.feature.lower().replace("_", "-")
+    image_tag = f"codeforge-{safe_feat}-verifier-export:{uuid.uuid4().hex[:8]}"
     build_proc = subprocess.run(
         ["docker", "build", "-t", image_tag, str(tests_dir)],
         capture_output=True,
@@ -887,42 +934,68 @@ def _extract_verifier_test_lists(
             f"{build_proc.stdout}\n{build_proc.stderr}"
         )
 
-    export_proc = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-i",
-            "--network=none",
-            image_tag,
-            "python",
-            "/tests/verify_helpers.py",
-            "export-test-lists",
-            "--repo",
-            spec.container.verifier_repo_dir,
-            "--test-suite-path",
-            spec.test_suite_path,
-            "--baseline-junit",
-            "/opt/baseline-junit.xml",
-            "--expected-feature",
-            "/opt/expected-feature-tests.json",
-            "--feature-test",
-            "/tests/feature_test.py",
-            "--feature-dest",
-            spec.feature_test_dest,
-        ],
-        input=ref_patch_text.replace("\r\n", "\n").encode("utf-8"),
-        capture_output=True,
-        timeout=spec.container.timeout_sec,
+    runner = spec.container.verifier_runner_user
+    clean_repo = spec.container.verifier_repo_dir
+    dest_in_exp = f"/tmp/exp_repo/{spec.feature_test_dest}"
+    q_runner = shlex.quote(runner)
+    q_clean_repo = shlex.quote(clean_repo)
+    q_dest = shlex.quote(dest_in_exp)
+    q_suite = shlex.quote(spec.test_suite_path)
+    q_feat_dest = shlex.quote(spec.feature_test_dest)
+
+    export_script = (
+        "set -eu\n"
+        "cat > /tmp/ref.patch\n"
+        f"cp -a {q_clean_repo} /tmp/exp_repo\n"
+        f"chown -R {q_runner}:{q_runner} /tmp/exp_repo /tmp/ref.patch\n"
+        f'su -s /bin/sh {q_runner} -c "'
+        f"export PYTHONPATH=/tmp/exp_repo/src PYTHONDONTWRITEBYTECODE=1; "
+        f'mkdir -p \\"\\$(dirname {q_dest})\\" '
+        f"&& cp /tests/feature_test.py {q_dest} "
+        f"&& python /tests/verify_helpers.py record-expected "
+        f"--repo /tmp/exp_repo --feature-test {q_dest} --output /tmp/expected-feature-tests.json "
+        f"&& rm -f {q_dest} "
+        f"&& python /tests/verify_helpers.py export-test-lists "
+        f"--repo /tmp/exp_repo --test-suite-path {q_suite} "
+        f"--baseline-junit /opt/baseline-junit.xml "
+        f"--expected-feature /tmp/expected-feature-tests.json "
+        f"--feature-test /tests/feature_test.py "
+        f"--feature-dest {q_feat_dest} < /tmp/ref.patch"
+        '"\n'
     )
-    stdout_text = export_proc.stdout.decode("utf-8", "replace")
-    stderr_text = export_proc.stderr.decode("utf-8", "replace")
-    if export_proc.returncode != 0:
-        raise RuntimeError(
-            f"Failed to export verifier test lists for {spec.task_name}:\n"
-            f"{stdout_text}\n{stderr_text}"
+
+    try:
+        export_proc = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--network=none",
+                image_tag,
+                "sh",
+                "-c",
+                export_script,
+            ],
+            input=ref_patch_text.replace("\r\n", "\n").encode("utf-8"),
+            capture_output=True,
+            timeout=spec.container.timeout_sec,
         )
-    return json.loads(stdout_text.strip().splitlines()[-1])  # type: ignore[no-any-return]
+        stdout_text = export_proc.stdout.decode("utf-8", "replace")
+        stderr_text = export_proc.stderr.decode("utf-8", "replace")
+        if export_proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to export verifier test lists for {spec.task_name}:\n"
+                f"{stdout_text}\n{stderr_text}"
+            )
+        return json.loads(stdout_text.strip().splitlines()[-1])  # type: ignore[no-any-return]
+    finally:
+        subprocess.run(
+            ["docker", "rmi", "-f", image_tag],
+            capture_output=True,
+            check=False,
+            timeout=60.0,
+        )
 
 
 def _resolve_verifier_test_lists(
@@ -978,13 +1051,35 @@ def build_task(
             update={"container": TaskContainerConfig.model_validate(container_data)}
         )
 
-    ref_patch_text = (spec_dir / spec.reference_patch_path).read_text(encoding="utf-8")
-    feature_test_src = spec_dir / spec.feature_test_path
+    ref_patch_file = safe_resolve_within(spec_dir, spec.reference_patch_path)
+    ref_patch_text = ref_patch_file.read_text(encoding="utf-8")
+    feature_test_src = safe_resolve_within(spec_dir, spec.feature_test_path)
     feature_test_text = feature_test_src.read_text(encoding="utf-8")
     feature_test_filename = feature_test_src.name
+    if feature_test_filename in ("", ".", ".."):
+        raise ValueError(f"Unsafe feature test filename: {feature_test_filename!r}")
 
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
+    spec_resolved = spec_dir.resolve()
+    forbidden_dirs: list[Path] = []
+    never_inside: list[Path] = [spec_resolved]
+    if spec_resolved.parent.name == "specs":
+        repo_root = spec_resolved.parent.parent
+        forbidden_dirs.extend(
+            [
+                repo_root,
+                repo_root / "tasks",
+                repo_root / "src",
+                repo_root / "tests",
+                repo_root / "fixtures",
+            ]
+        )
+        never_inside.append(spec_resolved.parent)
+
+    safe_remove_tree(
+        output_dir,
+        forbidden_dirs=tuple(forbidden_dirs),
+        never_inside=tuple(never_inside),
+    )
 
     generated: list[Path] = [
         _write_lf_utf8(output_dir / "instruction.md", render_instruction_md(spec)),

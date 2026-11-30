@@ -4,13 +4,205 @@ from __future__ import annotations
 
 import ast
 import math
+import re
+import shutil
 import tomllib
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from codeforge.patching import PatchError, compute_patch_sha256, validate_patch
 from codeforge.schemas import Rule, TaskSpec, ValidationResult
+
+_TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_RESERVED_TASK_IDS = frozenset({"all", "batch", "null", "none"})
+
+
+def format_toml_scalar(value: str | bool | int | float) -> str:
+    """Serialize a TOML scalar (basic string, bool, int, finite float) per TOML 1.0."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float cannot be serialized to TOML: {value!r}")
+        return repr(value)
+    out: list[str] = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def format_toml_list(values: list[str] | tuple[str, ...]) -> str:
+    """Serialize a list of strings as a TOML array with properly escaped elements."""
+    return "[" + ", ".join(format_toml_scalar(str(item)) for item in values) + "]"
+
+
+def dumps_toml(document: dict[str, Any]) -> str:
+    """Serialize a nested dict/array-of-tables structure to valid TOML and verify round-trip."""
+    lines: list[str] = []
+
+    def _emit_table(tbl: dict[str, Any], prefix: list[str]) -> None:
+        scalars: list[tuple[str, Any]] = []
+        subtables: list[tuple[str, dict[str, Any]]] = []
+        table_arrays: list[tuple[str, list[dict[str, Any]]]] = []
+
+        for key, val in tbl.items():
+            if val is None:
+                continue
+            if isinstance(val, dict):
+                subtables.append((key, val))
+            elif isinstance(val, list) and val and all(isinstance(x, dict) for x in val):
+                table_arrays.append((key, val))
+            else:
+                scalars.append((key, val))
+
+        if prefix and (scalars or not (subtables or table_arrays)):
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines.append(f"[{'.'.join(prefix)}]")
+
+        for key, val in scalars:
+            if isinstance(val, list):
+                lines.append(f"{key} = {format_toml_list([str(x) for x in val])}")
+            else:
+                lines.append(f"{key} = {format_toml_scalar(val)}")
+
+        for key, sub in subtables:
+            _emit_table(sub, [*prefix, key])
+
+        for key, items in table_arrays:
+            for item in items:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                lines.append(f"[[{'.'.join([*prefix, key])}]]")
+                _emit_table(item, [])
+
+    _emit_table(document, [])
+    rendered = "\n".join(lines).rstrip() + "\n"
+    tomllib.loads(rendered)
+    return rendered
+
+
+def validate_task_id(task_id: str) -> str:
+    """Validate a task directory identifier against traversal, separators, and unsafe names."""
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("Task identifier must be a non-empty string.")
+    if "\x00" in task_id or "/" in task_id or "\\" in task_id or ".." in task_id or ":" in task_id:
+        raise ValueError(f"Unsafe task identifier: {task_id!r}")
+    if not _TASK_ID_RE.fullmatch(task_id) or task_id in _RESERVED_TASK_IDS:
+        raise ValueError(
+            f"Invalid task identifier {task_id!r}; expected lowercase slug matching "
+            f"{_TASK_ID_RE.pattern!r}."
+        )
+    return task_id
+
+
+def safe_resolve_within(root: Path, rel_path: str, *, allow_dot: bool = False) -> Path:
+    """Resolve a relative path inside root, rejecting traversal, symlinks, and escapes."""
+    if "\x00" in str(root):
+        raise ValueError("Root path must not contain NUL bytes.")
+    if root.is_symlink():
+        raise ValueError(f"Root directory must not be a symlink: {root}")
+    if not isinstance(rel_path, str) or not rel_path.strip() or "\x00" in rel_path:
+        raise ValueError(f"Unsafe or empty relative path: {rel_path!r}")
+    if rel_path.startswith(("/", "\\")):
+        raise ValueError(f"Absolute path not permitted: {rel_path!r}")
+    win_path = PureWindowsPath(rel_path)
+    posix_path = PurePosixPath(rel_path)
+    if win_path.drive or win_path.is_absolute() or posix_path.is_absolute():
+        raise ValueError(f"Absolute path not permitted: {rel_path!r}")
+    segments = re.split(r"[/\\]", rel_path)
+    if ".." in segments:
+        raise ValueError(f"Path traversal ('..') not permitted: {rel_path!r}")
+    if not allow_dot and rel_path in (".", "./", ".\\"):
+        raise ValueError("Relative path must reference a child path, not '.'.")
+
+    root_resolved = root.resolve()
+    current = root_resolved
+    for part in (p for p in segments if p and p != "."):
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Symlink not permitted inside directory: {current}")
+    resolved = current.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"Path escapes intended directory: {rel_path!r}")
+    return resolved
+
+
+def safe_resolve_child_dir(parent_dir: Path, child_name: str) -> Path:
+    """Resolve a direct child directory under parent_dir with strict ID and symlink checks."""
+    validated_id = validate_task_id(child_name)
+    if "\x00" in str(parent_dir):
+        raise ValueError("Parent directory path must not contain NUL bytes.")
+    if parent_dir.is_symlink():
+        raise ValueError(f"Parent directory must not be a symlink: {parent_dir}")
+    parent_resolved = parent_dir.resolve()
+    candidate = parent_dir / validated_id
+    if candidate.is_symlink():
+        raise ValueError(f"Symlink directory not permitted: {candidate}")
+    resolved = candidate.resolve()
+    if resolved.parent != parent_resolved:
+        raise ValueError(f"Child path escapes parent directory: {candidate}")
+    return resolved
+
+
+def safe_remove_tree(
+    target_dir: Path,
+    *,
+    forbidden_dirs: tuple[Path, ...] = (),
+    never_inside: tuple[Path, ...] = (),
+) -> None:
+    """Safely delete a generated directory tree after verifying path boundaries and symlinks."""
+    if "\x00" in str(target_dir):
+        raise ValueError("Target directory path must not contain NUL bytes.")
+    if target_dir.is_symlink():
+        raise ValueError(f"Refusing to delete symlink directory: {target_dir}")
+
+    resolved = target_dir.resolve()
+    if resolved == resolved.parent:
+        raise ValueError(f"Refusing to delete filesystem root: {resolved}")
+
+    cwd_resolved = Path.cwd().resolve()
+    if resolved == cwd_resolved or cwd_resolved.is_relative_to(resolved):
+        raise ValueError(f"Refusing to delete working directory or ancestor: {resolved}")
+
+    for protected in forbidden_dirs:
+        protected_res = protected.resolve()
+        if resolved == protected_res or protected_res.is_relative_to(resolved):
+            raise ValueError(
+                f"Refusing to delete protected directory or ancestor {protected_res}: {resolved}"
+            )
+
+    for no_child in never_inside:
+        no_child_res = no_child.resolve()
+        if resolved == no_child_res or resolved.is_relative_to(no_child_res):
+            raise ValueError(f"Refusing to delete inside protected tree {no_child_res}: {resolved}")
+
+    if target_dir.exists():
+        if not target_dir.is_dir():
+            raise ValueError(f"Expected directory for deletion, found non-directory: {target_dir}")
+        shutil.rmtree(target_dir)
 
 
 @dataclass(frozen=True)
@@ -27,7 +219,13 @@ class FeatureTestAnalysis:
 
 def load_task_spec(spec_dir: Path) -> TaskSpec:
     """Load and validate specs/<task>/spec.toml into a canonical TaskSpec."""
-    spec_path = spec_dir / "spec.toml"
+    if "\x00" in str(spec_dir) or spec_dir.is_symlink():
+        raise ValueError(f"Unsafe or symlinked spec directory: {spec_dir}")
+    if not spec_dir.is_dir():
+        raise ValueError(f"Spec directory does not exist: {spec_dir}")
+    spec_path = safe_resolve_within(spec_dir, "spec.toml")
+    if not spec_path.is_file():
+        raise ValueError(f"Missing spec.toml in {spec_dir}")
     raw = tomllib.loads(spec_path.read_text(encoding="utf-8"))
 
     task_tbl = raw["task"]
@@ -208,35 +406,50 @@ def validate_task_spec(spec_dir: Path) -> tuple[TaskSpec, ValidationResult]:
     errors: list[str] = []
     allowed_files = tuple(spec.allowed_reference_files)
 
-    ref_patch_file = spec_dir / spec.reference_patch_path
     ref_sha: str | None = None
     try:
+        ref_patch_file = safe_resolve_within(spec_dir, spec.reference_patch_path)
         ref_text = ref_patch_file.read_text(encoding="utf-8")
         validate_patch(ref_text, allowed_files=allowed_files, allow_empty=False)
         ref_sha = compute_patch_sha256(ref_text)
-    except (OSError, PatchError) as exc:
+    except (OSError, ValueError, PatchError) as exc:
         errors.append(f"Reference patch validation failed: {exc}")
 
     alt_sha: str | None = None
     if spec.alternative_patch_path is not None:
-        alt_patch_file = spec_dir / spec.alternative_patch_path
         try:
+            alt_patch_file = safe_resolve_within(spec_dir, spec.alternative_patch_path)
             alt_text = alt_patch_file.read_text(encoding="utf-8")
             validate_patch(alt_text, allowed_files=allowed_files, allow_empty=False)
             alt_sha = compute_patch_sha256(alt_text)
-        except (OSError, PatchError) as exc:
+        except (OSError, ValueError, PatchError) as exc:
             errors.append(f"Alternative patch validation failed: {exc}")
 
     for mutant in spec.mutants:
-        mutant_file = spec_dir / mutant.patch_path
         try:
+            mutant_file = safe_resolve_within(spec_dir, mutant.patch_path)
             mutant_text = mutant_file.read_text(encoding="utf-8")
             validate_patch(mutant_text, allowed_files=allowed_files, allow_empty=False)
-        except (OSError, PatchError) as exc:
+        except (OSError, ValueError, PatchError) as exc:
             errors.append(f"Mutant {mutant.mutant_id!r} patch invalid: {exc}")
 
-    test_path = spec_dir / spec.feature_test_path
-    analysis = analyze_feature_tests(test_path, {r.rule_id for r in spec.rules})
+    try:
+        test_path = safe_resolve_within(spec_dir, spec.feature_test_path)
+        analysis = analyze_feature_tests(test_path, {r.rule_id for r in spec.rules})
+    except (OSError, ValueError, SyntaxError) as exc:
+        errors.append(f"Feature test validation failed: {exc}")
+        return spec, ValidationResult(
+            task_name=spec.task_name,
+            valid=False,
+            expected_feature_test_count=0,
+            rule_coverage={},
+            missing_rule_tests=[r.rule_id for r in spec.rules],
+            unlinked_tests=[],
+            reference_patch_sha256=ref_sha,
+            alternative_patch_sha256=alt_sha,
+            mutant_ids=tuple(m.mutant_id for m in spec.mutants),
+            errors=errors,
+        )
     errors.extend(analysis.errors)
 
     missing_rule_tests = [

@@ -5,11 +5,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 -s /bin/bash agent
 
-RUN pip install --no-cache-dir flit-core==3.12.0 pytest==9.2.0
+RUN PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \
+    flit-core==3.12.0 pytest==9.2.0
 
 RUN git clone --depth 1 --branch 8.5.1 https://github.com/pallets/click.git /workspace \
-    && git -C /workspace rev-parse HEAD | grep -qx "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1" \
-    && pip install --no-cache-dir --no-deps --no-build-isolation -e /workspace \
+    && git -C /workspace rev-parse HEAD | grep -qx cf19179e8e2fd54c601378cec9e0d21bb12b6fb1 \
+    && PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \
+        --no-deps --no-build-isolation -e /workspace \
     && chown -R agent:agent /workspace
 
 USER agent

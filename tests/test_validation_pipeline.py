@@ -14,7 +14,9 @@ from codeforge.cli import app as cli_app
 from codeforge.factory import load_task_spec
 from codeforge.sandbox.docker_harness import (
     collect_forbidden_leak_signatures,
+    extract_added_python_definitions,
     run_command_with_timeout,
+    scan_python_source_for_leaks,
 )
 from codeforge.sandbox.redaction import redact_text, redact_value
 from codeforge.sandbox.validator import _check_trial_set_consistency, validate_task
@@ -592,3 +594,174 @@ def test_validate_cli_rejects_missing_or_conflicting_all_and_task(tmp_path: Path
         cli_app, ["validate", "duration", "--all", "--root", str(tmp_path)]
     )
     assert res_both.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    "bad_task",
+    ["../outside", "../../etc", "a/b", "a\\b", "/abs/path", "C:\\Windows", "all"],
+)
+def test_validate_task_rejects_traversal_and_unsafe_output_dir(
+    tmp_path: Path, bad_task: str
+) -> None:
+    unrelated = tmp_path / "outside"
+    unrelated.mkdir(parents=True)
+    sentinel = unrelated / "keep.txt"
+    sentinel.write_text("safe", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        validate_task(bad_task, root=tmp_path)
+
+    res = CliRunner().invoke(cli_app, ["validate", bad_task, "--root", str(tmp_path)])
+    assert res.exit_code == 2
+    assert sentinel.read_text(encoding="utf-8") == "safe"
+
+    _write_dummy_spec(tmp_path)
+    with pytest.raises(ValueError, match="Unsafe validation output_dir"):
+        validate_task("widget", root=tmp_path, output_dir=tmp_path / "specs")
+
+
+def test_leak_detection_covers_functions_async_nested_malformed_and_avoids_false_positives(
+    tmp_path: Path,
+) -> None:
+    # 1. Real file_secrets spec (method additions only, no new class) must yield helper methods
+    fs_dir = Path(__file__).resolve().parent.parent / "specs" / "file_secrets"
+    fs_spec = load_task_spec(fs_dir)
+    fs_sigs = collect_forbidden_leak_signatures(fs_dir, tmp_path / "missing_fs", fs_spec)
+    assert "def _candidate_envvar_names" in fs_sigs["added_symbols"]
+    assert "def _read_envvar_file" in fs_sigs["added_symbols"]
+    # Modified Option.__init__ and dunders must not cause false positives on unmodified files
+    assert not any("__init__" in s for s in fs_sigs["added_symbols"])
+
+    # 2. Duration spec: class Duration added, bare convert() is scoped to Duration.convert
+    dur_dir = Path(__file__).resolve().parent.parent / "specs" / "duration"
+    dur_spec = load_task_spec(dur_dir)
+    dur_sigs = collect_forbidden_leak_signatures(dur_dir, tmp_path / "missing_dur", dur_spec)
+    assert "class Duration" in dur_sigs["added_symbols"]
+    assert "def Duration.convert" in dur_sigs["added_symbols"]
+    assert "def convert" not in dur_sigs["added_symbols"]
+    # Negative check: unrelated Choice.convert does not trigger Duration leak
+    unrelated_src = "class Choice:\n    def convert(self, value):\n        return value\n"
+    assert scan_python_source_for_leaks(unrelated_src, dur_sigs["added_symbols"]) == []
+
+    # 3. Class-only, function-only, async, and nested definitions extracted via AST
+    mixed_patch = (
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,3 +1,16 @@\n"
+        " x = 1\n"
+        "+class SoloClass:\n"
+        "+    class InnerCfg:\n"
+        "+        pass\n"
+        "+\n"
+        "+def fn_only(a: int) -> int:\n"
+        "+    def _nested_helper() -> int:\n"
+        "+        return a\n"
+        "+    return _nested_helper()\n"
+        "+\n"
+        "+async def fetch_async(url: str) -> str:\n"
+        "+    async def _inner_async() -> str:\n"
+        "+        return url\n"
+        "+    return await _inner_async()\n"
+    )
+    mixed_syms = extract_added_python_definitions(mixed_patch)
+    assert "class SoloClass" in mixed_syms
+    assert "class SoloClass.InnerCfg" in mixed_syms
+    assert "def fn_only" in mixed_syms
+    assert "def fn_only._nested_helper" in mixed_syms
+    assert "async def fetch_async" in mixed_syms
+    assert "async def fetch_async._inner_async" in mixed_syms
+
+    # True positives in valid Python source
+    assert "def fn_only" in scan_python_source_for_leaks(
+        "def fn_only(x):\n    return x\n", mixed_syms
+    )
+    assert "async def fetch_async" in scan_python_source_for_leaks(
+        "async def fetch_async(u):\n    return u\n", mixed_syms
+    )
+    # Negative test: comment/string mention in valid Python must NOT trigger AST false positive
+    clean_comment_src = (
+        "# Note: def fn_only(x): pass\n"
+        'MSG = "async def fetch_async(): pass"\n'
+        "def safe_func():\n    return MSG\n"
+    )
+    assert scan_python_source_for_leaks(clean_comment_src, mixed_syms) == []
+
+    # 4. Malformed / incomplete Python in both patch hunk and target source handled safely
+    malformed_patch = (
+        "--- a/src/broken.py\n"
+        "+++ b/src/broken.py\n"
+        "@@ -1,1 +1,4 @@\n"
+        " a = 1\n"
+        "+def truncated_fn(:\n"
+        "+async def incomplete_async(\n"
+    )
+    malformed_syms = extract_added_python_definitions(malformed_patch)
+    assert "def truncated_fn" in malformed_syms
+    assert "async def incomplete_async" in malformed_syms
+    assert scan_python_source_for_leaks(
+        "def truncated_fn(:\n    broken syntax here", malformed_syms
+    ) == ["def truncated_fn"]
+
+
+def test_key_aware_redaction_preserves_diagnostics_and_redacts_nested_secrets(
+    tmp_path: Path,
+) -> None:
+    payload = {
+        "password": "literal-db-password",
+        "API_KEY": "custom-literal-key",
+        "Access-Token": "literal-access-tok",
+        "authorization": "CustomScheme secret-header",
+        "clientSecret": "client-sec-123",
+        "secrets": ["list-secret-1", {"token": "nested-tok-2"}],
+        "items": [
+            {"X-Api-Key": "nested-api-key", "status": "ok"},
+            {"credentials": ("user-pass", 12345), "gemini_configured": True},
+        ],
+        "prompt_tokens": 11567,
+        "completion_tokens": 983,
+        "cached_tokens": 0,
+        "total_tokens": 12550,
+        "max_output_tokens": 8192,
+        "git_dirty": False,
+        "api_key_configured": True,
+    }
+    redacted = redact_value(payload, project_root=tmp_path)
+    serialized = json.dumps(redacted)
+
+    for leaked in (
+        "literal-db-password",
+        "custom-literal-key",
+        "literal-access-tok",
+        "secret-header",
+        "client-sec-123",
+        "list-secret-1",
+        "nested-tok-2",
+        "nested-api-key",
+        "user-pass",
+    ):
+        assert leaked not in serialized
+
+    assert redacted["password"] == "<REDACTED>"
+    assert redacted["API_KEY"] == "<REDACTED>"
+    assert redacted["Access-Token"] == "<REDACTED>"
+    assert redacted["authorization"] == "<REDACTED>"
+    assert redacted["clientSecret"] == "<REDACTED>"
+    assert redacted["secrets"] == ["<REDACTED>", {"token": "<REDACTED>"}]
+    assert redacted["items"][0] == {"X-Api-Key": "<REDACTED>", "status": "ok"}
+    assert redacted["items"][1] == {
+        "credentials": ["<REDACTED>", "<REDACTED>"],
+        "gemini_configured": True,
+    }
+    assert redacted["prompt_tokens"] == 11567
+    assert redacted["completion_tokens"] == 983
+    assert redacted["cached_tokens"] == 0
+    assert redacted["total_tokens"] == 12550
+    assert redacted["max_output_tokens"] == 8192
+    assert redacted["git_dirty"] is False
+    assert redacted["api_key_configured"] is True
+
+    exc_msg = redact_text(
+        "Auth failed: access_token=tok_xyz client_secret: csec_999 authorization=Basic_abc"
+    )
+    for leaked in ("tok_xyz", "csec_999", "Basic_abc"):
+        assert leaked not in exc_msg
