@@ -1,0 +1,278 @@
+"""Offline unit tests for `codeforge validate`, redaction, and failure modes."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from typer.testing import CliRunner
+
+from codeforge.cli import app as cli_app
+from codeforge.factory import load_task_spec
+from codeforge.sandbox.docker_harness import (
+    collect_forbidden_leak_signatures,
+    run_command_with_timeout,
+)
+from codeforge.sandbox.redaction import redact_text, redact_value
+from codeforge.sandbox.validator import _check_trial_set_consistency, validate_task
+
+
+def _write_dummy_spec(root: Path, *, link_all_rules: bool = True) -> Path:
+    spec_dir = root / "specs" / "widget"
+    (spec_dir / "tests").mkdir(parents=True)
+    second_decorator = '@rule("W2")\n' if link_all_rules else ""
+    spec_toml = (
+        '[task]\nname = "acme/widget"\nversion = "0.1.0"\n'
+        'description = "Build widget helper"\nkeywords = ["widget"]\n\n'
+        '[metadata]\nrepo = "acme/widget"\nrepo_url = "https://github.com/acme/widget.git"\n'
+        f'base_version = "1.0.0"\nbase_commit = "{"a" * 40}"\nfeature = "widget"\n'
+        'allowed_reference_files = ["src/widget/__init__.py"]\n'
+        'reference_patch_path = "solution.patch"\n'
+        'feature_test_path = "tests/test_widget.py"\n'
+        'feature_test_dest = "tests/test_widget.py"\ntest_suite_path = "tests"\n\n'
+        f'[container]\nbase_image = "python:3.13-slim@sha256:{"0" * 64}"\n'
+        'pytest_version = "9.2.0"\nflit_core_version = "3.12.0"\napt_packages = []\n'
+        'verifier_repo_dir = "/opt/acme-clean"\n\n'
+        '[instruction]\ntitle = "Implement widget_parse"\nintro = "Implement helper."\n\n'
+        '[[rules]]\nrule_id = "W1"\norder = 1\ntitle = "Export"\ndetails = ["Export fn."]\n\n'
+        '[[rules]]\nrule_id = "W2"\norder = 2\ntitle = "Trim"\ndetails = ["Trim input."]\n'
+    )
+    (spec_dir / "spec.toml").write_text(spec_toml, encoding="utf-8")
+    (spec_dir / "solution.patch").write_text(
+        "--- a/src/widget/__init__.py\n+++ b/src/widget/__init__.py\n"
+        "@@ -0,0 +1,2 @@\n+def widget_parse(s: str) -> str:\n+    return s.strip()\n",
+        encoding="utf-8",
+    )
+    (spec_dir / "tests" / "test_widget.py").write_text(
+        "import pytest\n\ndef rule(*ids):\n    return lambda fn: fn\n\n"
+        '@rule("W1")\n@pytest.mark.parametrize("v", ["a", "b"])\n'
+        "def test_export(v):\n    assert isinstance(v, str)\n\n"
+        f"{second_decorator}def test_trim():\n    assert True\n",
+        encoding="utf-8",
+    )
+    return spec_dir
+
+
+def test_cli_validate_rejects_repeat_below_one() -> None:
+    res = CliRunner().invoke(cli_app, ["validate", "duration", "--repeat", "0"])
+    assert res.exit_code != 0
+
+    with pytest.raises(ValueError, match="repeat"):
+        validate_task("duration", repeat=0)
+
+
+def test_redaction_removes_secrets_env_values_and_user_paths(tmp_path: Path) -> None:
+    fake_env = {
+        "GEMINI_API_KEY": "AIzaSyDummySecretValue1234567890",
+        "GITHUB_TOKEN": "ghp_secretTokenValue1234567890abcd",
+        "USERPROFILE": str(Path.home()),
+        "USERNAME": Path.home().name,
+    }
+    raw = (
+        f"Running in {tmp_path} for user {Path.home()}\\secret\\repo "
+        f"with key={fake_env['GEMINI_API_KEY']} and token {fake_env['GITHUB_TOKEN']}"
+    )
+    cleaned = redact_text(raw, project_root=tmp_path, environ=fake_env)
+    assert fake_env["GEMINI_API_KEY"] not in cleaned
+    assert fake_env["GITHUB_TOKEN"] not in cleaned
+    assert str(Path.home()) not in cleaned
+    assert str(tmp_path) not in cleaned
+    assert "<REDACTED>" in cleaned
+    assert "<HOME>" in cleaned
+    assert "<REPO_ROOT>" in cleaned
+
+    nested = redact_value(
+        {"HOME": str(Path.home()), "secret": fake_env["GEMINI_API_KEY"]},
+        project_root=tmp_path,
+        environ=fake_env,
+    )
+    assert str(Path.home()) not in str(nested)
+    assert fake_env["GEMINI_API_KEY"] not in str(nested)
+
+
+def test_validate_rejects_untested_rule_and_names_gate(tmp_path: Path) -> None:
+    _write_dummy_spec(tmp_path, link_all_rules=False)
+    res = CliRunner().invoke(
+        cli_app,
+        [
+            "validate",
+            "widget",
+            "--root",
+            str(tmp_path),
+            "--output-dir",
+            str(tmp_path / "val_out"),
+        ],
+    )
+    assert res.exit_code == 1
+    assert "spec_validation" in res.stdout
+
+    report = json.loads((tmp_path / "val_out" / "validation_report.json").read_text("utf-8"))
+    assert report["overall_status"] == "failed"
+    assert report["failed_gates"] == ["spec_validation"]
+    assert report["gates"][0]["reward"] is None
+
+
+def test_timeout_reports_error_status_not_reward_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout", 1))
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    outcome = run_command_with_timeout(["echo", "hi"], timeout_sec=1.0)
+    assert outcome.timed_out is True
+    assert outcome.returncode is None
+    assert outcome.error is not None and "timed out" in outcome.error
+
+
+def test_consistency_gate_catches_differing_test_ids_with_same_reward() -> None:
+    run1 = {"passed": ["t::a", "t::b"], "failed": ["t::c"], "errors": [], "skipped": []}
+    run2 = {"passed": ["t::a", "t::c"], "failed": ["t::b"], "errors": [], "skipped": []}
+    res = _check_trial_set_consistency("nop_consistency", [run1, run1, run2])
+    assert res.status == "failed"
+    assert res.details["mismatch_runs"] == [3]
+
+
+def test_validate_pipeline_handles_broken_solution_mutant_survival_and_infra_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spec_dir = _write_dummy_spec(tmp_path, link_all_rules=True)
+    # Add an alternative patch and one mutant on the dummy spec
+    (spec_dir / "alt.patch").write_text(
+        (spec_dir / "solution.patch").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (spec_dir / "mutant.patch").write_text(
+        "--- a/src/widget/__init__.py\n"
+        "+++ b/src/widget/__init__.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def widget_parse(s: str) -> str:\n"
+        "+    return s\n",
+        encoding="utf-8",
+    )
+    spec_toml = (spec_dir / "spec.toml").read_text(encoding="utf-8")
+    spec_toml = spec_toml.replace(
+        'reference_patch_path = "solution.patch"',
+        'reference_patch_path = "solution.patch"\nalternative_patch_path = "alt.patch"',
+    )
+    spec_toml += (
+        '\n[[mutants]]\nmutant_id = "MW1"\nrule_id = "W2"\n'
+        'description = "Skip strip"\npatch_path = "mutant.patch"\n'
+    )
+    (spec_dir / "spec.toml").write_text(spec_toml, encoding="utf-8")
+
+    monkeypatch.setattr("codeforge.sandbox.validator.find_harbor_executable", lambda: "harbor")
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.run_command_with_timeout",
+        lambda cmd, **kwargs: SimpleNamespace(
+            returncode=0, stdout="ok", stderr="", duration_seconds=0.01, error=None
+        ),
+    )
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.check_agent_container_isolation",
+        lambda *a, **k: (True, "CLEAN", {"leaks": []}),
+    )
+
+    def _fake_harbor_trial(**kwargs):
+        gate = kwargs["job_name"]
+        if gate == "nop_2":
+            # Simulate infrastructure error -> status="error", reward=None (NEVER reward=0.0!)
+            from codeforge.sandbox.models import GateResult
+
+            return (
+                GateResult(
+                    gate=gate,
+                    category="harbor",
+                    status="error",
+                    reward=None,
+                    duration_seconds=0.01,
+                    details={"error": "Docker daemon timeout"},
+                ),
+                "timeout",
+                {},
+            )
+        from codeforge.sandbox.models import GateResult
+
+        exp = kwargs["expected_reward"]
+        return (
+            GateResult(
+                gate=gate,
+                category="harbor",
+                status="passed",
+                reward=exp,
+                duration_seconds=0.01,
+                details={},
+            ),
+            "ok",
+            {"passed": ["a"], "failed": [], "errors": [], "skipped": []},
+        )
+
+    monkeypatch.setattr("codeforge.sandbox.validator._run_harbor_trial_once", _fake_harbor_trial)
+
+    def _fake_verifier_run(img, spec, setup_sh, **kwargs):
+        from codeforge.sandbox.docker_harness import ContainerRunOutcome
+
+        # Broken alternative scores 0.0, surviving mutant also scores 1.0
+        if "alt" in setup_sh or "VERIFY" not in setup_sh:
+            pass
+        return ContainerRunOutcome(
+            reward=0.0, status="completed", logs="failed", duration_seconds=0.01
+        )
+
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.run_verifier_container_with_setup", _fake_verifier_run
+    )
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.evaluate_patch_in_verifier",
+        lambda *a, **k: {
+            "status": "failed",
+            "caught_by_rule": [],
+            "failed_base_funcs": [],
+            "duration_seconds": 0.01,
+            "logs": "mutant survived",
+        },
+    )
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.run_spec_cheat_and_isolation_checks",
+        lambda *a, **k: [],
+    )
+
+    res = CliRunner().invoke(
+        cli_app,
+        [
+            "validate",
+            "widget",
+            "--root",
+            str(tmp_path),
+            "--output-dir",
+            str(tmp_path / "val_mixed"),
+            "--repeat",
+            "2",
+        ],
+    )
+    assert res.exit_code == 2
+    report = json.loads((tmp_path / "val_mixed" / "validation_report.json").read_text("utf-8"))
+    assert report["overall_status"] == "error"
+    assert "nop_2" in report["failed_gates"]
+    assert "nop_consistency" in report["failed_gates"]
+    assert "alternative" in report["failed_gates"]
+    assert "mutant:MW1" in report["failed_gates"]
+    nop2 = next(g for g in report["gates"] if g["gate"] == "nop_2")
+    assert nop2["status"] == "error"
+    assert nop2["reward"] is None
+
+
+def test_forbidden_leak_signatures_capture_renamed_solutions_and_tests(
+    tmp_path: Path,
+) -> None:
+    spec_dir = Path(__file__).resolve().parent.parent / "specs" / "duration"
+    spec = load_task_spec(spec_dir)
+    sigs = collect_forbidden_leak_signatures(spec_dir, tmp_path / "missing_task", spec)
+    assert "reference_patch" in sigs["forbidden_hashes"].values()
+    assert "alternative_patch" in sigs["forbidden_hashes"].values()
+    assert "feature_test" in sigs["forbidden_hashes"].values()
+    assert any("class Duration" in s for s in sigs["added_symbols"])
+    assert any(d.startswith("def test_") for d in sigs["feature_test_defs"])

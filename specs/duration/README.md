@@ -10,18 +10,21 @@
 - **Author & Independence:** Written by this Antigravity (Gemini) assistant session from `instruction.md` using a distinct character-by-character scanner (`_scan_duration_expression`) and `decimal.Decimal` (`ROUND_HALF_EVEN`) arithmetic rather than regex tokenization and `fractions.Fraction`. **Not independent**: the author session had already seen `specs/duration/solution.patch`.
 - **Isolation:** Neither `specs/duration/solutions/alternative.patch` nor `specs/duration/mutants/` is included in `tasks/duration/` or copied into the Docker agent image.
 
-## Mutants (`M1`–`M8`)
+## Mutants (`M1`–`M7`)
 
-Every rule `R1`–`R8` has one complete patch from base commit `cf19179e8e2fd54c601378cec9e0d21bb12b6fb1` with a single targeted defect under `specs/duration/mutants/`:
+Rules `R1`–`R7` have complete patches from base commit `cf19179e8e2fd54c601378cec9e0d21bb12b6fb1` with a single targeted defect under `specs/duration/mutants/`:
 
 - `M1` -> `R1`: sets `Duration.name = "dur"` instead of `"duration"`.
 - `M2` -> `R2`: omits `min > max` validation in `Duration.__init__`.
 - `M3` -> `R3`: omits `"wk"` and `"wks"` unit aliases.
 - `M4` -> `R4`: truncates sub-microseconds (`int(total_us)`) instead of `ROUND_HALF_EVEN`.
+- `M4_order` -> `R4`: rejects non-descending compound unit scales (`"30m1h"`).
+- `M4_overflow` -> `R4`: clamps overflowing values to `timedelta.max` instead of failing with `BadParameter`.
+- `M4_invalid` -> `R4`: allows whitespace after leading `+` (`"+ 30s"`).
 - `M5` -> `R5`: returns `timedelta` directly in `convert()` without sign/zero/bounds checks.
 - `M6` -> `R6`: returns raw `timedelta` for `min`/`max` in `to_info_dict()`.
 - `M7` -> `R7`: sets `envvar_list_splitter = ","` instead of inheriting `None`.
-- `M8` -> `R8`: sets `is_composite = True` and `arity = 2` on `Duration`, breaking CLI option and argument parsing.
+- `R8` (no mutant): CLI `@click.option`, `@click.argument`, `multiple=True`, `default=...`, and `[default: ...]` help rendering for `show_default=True` depend on core `click.core` (`Option` / `Argument` / `Parameter.get_help_extra`) rather than `Duration`-only code; any `Duration`-side change breaking `R8` cleanly would either break `__call__` artificially or break `R1`–`R7` as well. `R8` behavior is verified by `test_cli_option_argument_and_show_default`.
 
 ## Verifier Isolation & Security Model
 

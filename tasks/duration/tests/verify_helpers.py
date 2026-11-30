@@ -148,12 +148,16 @@ def _extract_src_diff(
 
 
 def cmd_apply_src(args: argparse.Namespace) -> int:
-    patch_bytes = _extract_src_diff(
-        workspace_dir=Path(args.workspace),
-        clean_repo_dir=Path(args.clean_repo),
-        base_commit=args.base_commit,
-        temp_index=Path(args.temp_index),
-    )
+    try:
+        patch_bytes = _extract_src_diff(
+            workspace_dir=Path(args.workspace),
+            clean_repo_dir=Path(args.clean_repo),
+            base_commit=args.base_commit,
+            temp_index=Path(args.temp_index),
+        )
+    except ValueError as exc:
+        print(f"SECURITY_REJECT: {exc}", file=sys.stderr)
+        return 1
     if patch_bytes:
         subprocess.run(
             ["git", "-C", args.clean_repo, "apply", "--binary", "--whitespace=nowarn", "-"],
@@ -251,58 +255,99 @@ def cmd_record_expected(args: argparse.Namespace) -> int:
 
 
 def cmd_verify_report(args: argparse.Namespace) -> int:
-    if args.pytest_exit_code != 0:
-        print(f"pytest failed with exit code {args.pytest_exit_code}", file=sys.stderr)
-        return 1
-
-    baseline_cases, baseline_failed, baseline_skipped, baseline_total = _parse_junit_cases(
-        Path(args.baseline_junit)
-    )
-    if baseline_failed:
-        print("Baseline junit fixture has failures", file=sys.stderr)
+    actual_junit_path = Path(args.actual_junit)
+    if not actual_junit_path.is_file():
+        if args.pytest_exit_code == 0:
+            print(
+                "EARLY_EXIT: Missing JUnit XML report despite pytest exit code 0",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"VERIFY_FAIL[NO_REPORT]: Missing JUnit XML report (rc={args.pytest_exit_code})",
+                file=sys.stderr,
+            )
         return 1
 
     expected_feature = {
         (item[0], item[1])
         for item in json.loads(Path(args.expected_feature).read_text(encoding="utf-8"))
     }
-    actual_cases, actual_failed, actual_skipped, actual_total = _parse_junit_cases(
-        Path(args.actual_junit)
-    )
+    try:
+        actual_cases, actual_failed, actual_skipped, actual_total = _parse_junit_cases(
+            actual_junit_path
+        )
+    except ET.ParseError as exc:
+        print(f"INVALID_REPORT: Failed to parse JUnit XML ({exc})", file=sys.stderr)
+        return 1
+
     if actual_failed:
-        print(f"Failing tests found: {sorted(actual_failed)[:5]}", file=sys.stderr)
+        print(
+            f"VERIFY_FAIL[TEST_FAILURE]: Failing tests found: {sorted(actual_failed)[:5]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.pytest_exit_code != 0:
+        print(
+            f"VERIFY_FAIL[PYTEST_EXIT]: pytest failed with exit code {args.pytest_exit_code}",
+            file=sys.stderr,
+        )
+        return 1
+
+    baseline_cases, baseline_failed, baseline_skipped, baseline_total = _parse_junit_cases(
+        Path(args.baseline_junit)
+    )
+    if baseline_failed:
+        print("VERIFY_FAIL[BASELINE_INVALID]: Baseline junit fixture has failures", file=sys.stderr)
         return 1
 
     actual_set = set(actual_cases)
     missing_feature = expected_feature - actual_set
     if missing_feature:
-        print(f"Missing feature tests: {sorted(missing_feature)[:5]}", file=sys.stderr)
+        print(
+            f"VERIFY_FAIL[MISSING_FEATURE]: Missing feature tests: {sorted(missing_feature)[:5]}",
+            file=sys.stderr,
+        )
         return 1
 
     skipped_feature = expected_feature & actual_skipped
     if skipped_feature:
-        print(f"Feature tests unexpectedly skipped: {sorted(skipped_feature)[:5]}", file=sys.stderr)
+        print(
+            "VERIFY_FAIL[SKIPPED_FEATURE]: Feature tests unexpectedly skipped: "
+            f"{sorted(skipped_feature)[:5]}",
+            file=sys.stderr,
+        )
         return 1
 
     baseline_set = set(baseline_cases)
     missing_baseline = baseline_set - actual_set
     if missing_baseline:
-        print(f"Missing baseline tests: {sorted(missing_baseline)[:5]}", file=sys.stderr)
+        print(
+            "VERIFY_FAIL[MISSING_BASELINE]: Missing baseline tests: "
+            f"{sorted(missing_baseline)[:5]}",
+            file=sys.stderr,
+        )
         return 1
 
     extra_skips = actual_skipped - baseline_skipped
     if extra_skips:
-        print(f"Unexpectedly skipped baseline tests: {sorted(extra_skips)[:5]}", file=sys.stderr)
+        print(
+            "VERIFY_FAIL[EXTRA_SKIPS]: Unexpectedly skipped baseline tests: "
+            f"{sorted(extra_skips)[:5]}",
+            file=sys.stderr,
+        )
         return 1
 
     expected_min_total = baseline_total + len(expected_feature)
     if actual_total < expected_min_total:
         print(
-            f"Incomplete test execution: {actual_total} < {expected_min_total}",
+            f"VERIFY_FAIL[INCOMPLETE_EXECUTION]: {actual_total} < {expected_min_total}",
             file=sys.stderr,
         )
         return 1
 
+    print(f"VERIFY_PASS: total={actual_total} feature={len(expected_feature)}")
     return 0
 
 

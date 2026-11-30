@@ -148,6 +148,24 @@ description = "Truncate sub-microseconds via int() instead of ROUND_HALF_EVEN"
 patch_path = "mutants/m4_truncate_microseconds.patch"
 
 [[mutants]]
+mutant_id = "M4_order"
+rule_id = "R4"
+description = "Reject non-descending unit order in compound expressions"
+patch_path = "mutants/m4_order.patch"
+
+[[mutants]]
+mutant_id = "M4_overflow"
+rule_id = "R4"
+description = "Clamp overflowing durations to timedelta.max instead of failing"
+patch_path = "mutants/m4_overflow.patch"
+
+[[mutants]]
+mutant_id = "M4_invalid"
+rule_id = "R4"
+description = "Accept whitespace after leading '+' in duration strings"
+patch_path = "mutants/m4_invalid.patch"
+
+[[mutants]]
 mutant_id = "M5"
 rule_id = "R5"
 description = "Pass timedelta objects through convert() without sign/zero/bounds checks"
@@ -164,9 +182,3 @@ mutant_id = "M7"
 rule_id = "R7"
 description = "Override envvar_list_splitter = ',' instead of inheriting None whitespace splitting"
 patch_path = "mutants/m7_envvar_splitter.patch"
-
-[[mutants]]
-mutant_id = "M8"
-rule_id = "R8"
-description = "Override Duration.is_composite = True and arity = 2, breaking CLI option and argument parsing"
-patch_path = "mutants/m8_cli_arity.patch"

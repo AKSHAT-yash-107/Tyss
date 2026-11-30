@@ -11,7 +11,7 @@ index a34ab02..61f8c42 100644
  from .types import FLOAT as FLOAT
  from .types import FloatRange as FloatRange
 diff --git a/src/click/types.py b/src/click/types.py
-index b6e98a9..b714df0 100644
+index b6e98a9..dae8530 100644
 --- a/src/click/types.py
 +++ b/src/click/types.py
 @@ -4,11 +4,13 @@ import abc
@@ -28,7 +28,7 @@ index b6e98a9..b714df0 100644
  from gettext import gettext as _
  from gettext import ngettext
  
-@@ -590,6 +592,223 @@ class DateTime(ParamType[datetime]):
+@@ -590,6 +592,221 @@ class DateTime(ParamType[datetime]):
          return "DateTime"
  
  
@@ -62,9 +62,9 @@ index b6e98a9..b714df0 100644
 +    "millisecond": ("ms", 1_000),
 +    "milliseconds": ("ms", 1_000),
 +}
-+_DURATION_BARE_RE = re.compile(r"^\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
++_DURATION_BARE_RE = re.compile(r"^\+?\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 +_DURATION_COMPOUND_RE = re.compile(
-+    r"^(?:\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*[a-zA-Z]+)"
++    r"^(?:\+?\s*(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*[a-zA-Z]+)"
 +    r"(?:\s*(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*[a-zA-Z]+)*$"
 +)
 +_DURATION_TOKEN_RE = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*([a-zA-Z]+)")
@@ -94,8 +94,6 @@ index b6e98a9..b714df0 100644
 +    """
 +
 +    name = "duration"
-+    is_composite = True
-+    arity = 2
 +
 +    def __init__(
 +        self,

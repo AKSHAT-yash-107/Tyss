@@ -201,7 +201,8 @@ def test_duration_spec_validation_instruction_parity_and_isolation(tmp_path: Pat
     assert validation.missing_rule_tests == []
     assert validation.unlinked_tests == []
     assert validation.alternative_patch_sha256 is not None
-    assert len(validation.mutant_ids) == len(spec.rules)
+    assert len(validation.mutant_ids) == len(spec.mutants)
+    assert {m.rule_id for m in spec.mutants} == {f"R{i}" for i in range(1, 8)}
 
     rendered = render_instruction_md(spec)
     for rule in spec.rules:

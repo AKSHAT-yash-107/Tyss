@@ -1,0 +1,742 @@
+"""Spec-agnostic Docker container execution helpers for task and cheat validation."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from codeforge.schemas import TaskSpec
+
+
+@dataclass(frozen=True)
+class CommandOutcome:
+    """Result of running an external subprocess with timeout enforcement."""
+
+    returncode: int | None
+    stdout: str
+    stderr: str
+    duration_seconds: float
+    timed_out: bool = False
+    interrupted: bool = False
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ContainerRunOutcome:
+    """Result of executing `/tests/test.sh` inside a separate verifier container."""
+
+    reward: float | None
+    status: str  # "completed" | "error"
+    logs: str
+    duration_seconds: float
+    error: str | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+def find_harbor_executable() -> str | None:
+    """Locate the isolated `harbor` CLI binary if installed."""
+    found = shutil.which("harbor")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / ("harbor.exe" if os.name == "nt" else "harbor")
+    return str(candidate) if candidate.is_file() else None
+
+
+def find_uv_executable() -> str | None:
+    """Locate `uv` binary if installed."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv")
+    return str(candidate) if candidate.is_file() else None
+
+
+def run_command_with_timeout(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
+    timeout_sec: float = 120.0,
+) -> CommandOutcome:
+    """Execute a subprocess with explicit timeout; never masks timeouts or interrupts."""
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+        return CommandOutcome(
+            returncode=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            duration_seconds=time.monotonic() - started,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = (
+            exc.stdout.decode("utf-8", "replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        stderr = (
+            exc.stderr.decode("utf-8", "replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        return CommandOutcome(
+            returncode=None,
+            stdout=stdout,
+            stderr=stderr,
+            duration_seconds=time.monotonic() - started,
+            timed_out=True,
+            error=f"Command timed out after {timeout_sec}s: {' '.join(cmd)}",
+        )
+    except OSError as exc:
+        return CommandOutcome(
+            returncode=None,
+            stdout="",
+            stderr="",
+            duration_seconds=time.monotonic() - started,
+            error=f"OS error running {cmd[0]}: {exc}",
+        )
+    except KeyboardInterrupt:
+        return CommandOutcome(
+            returncode=None,
+            stdout="",
+            stderr="",
+            duration_seconds=time.monotonic() - started,
+            interrupted=True,
+            error=f"Interrupted while running {' '.join(cmd)}",
+        )
+
+
+def derive_target_python_file_and_module(spec: TaskSpec) -> tuple[str, str]:
+    """Derive a Python file path under `src/` and its importable module name from TaskSpec."""
+    for rel in spec.allowed_reference_files:
+        if rel.endswith(".py"):
+            mod = rel
+            if mod.startswith("src/"):
+                mod = mod[len("src/") :]
+            if mod.endswith("/__init__.py"):
+                mod = mod[: -len("/__init__.py")]
+            elif mod.endswith(".py"):
+                mod = mod[:-3]
+            return rel, mod.replace("/", ".")
+    first = spec.allowed_reference_files[0]
+    return first, first.split("/")[-1].removesuffix(".py")
+
+
+def _parse_junit_details(xml_text: str) -> dict[str, Any]:
+    root = ET.fromstring(xml_text)
+    passed: list[str] = []
+    failed: list[str] = []
+    errors: list[str] = []
+    skipped: list[str] = []
+    for tc in root.iter("testcase"):
+        node = f"{tc.attrib.get('classname', '')}::{tc.attrib.get('name', '')}"
+        if tc.find("error") is not None:
+            errors.append(node)
+        elif tc.find("failure") is not None:
+            failed.append(node)
+        elif tc.find("skipped") is not None:
+            skipped.append(node)
+        else:
+            passed.append(node)
+    return {
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "skipped": skipped,
+        "total": len(passed) + len(failed) + len(errors) + len(skipped),
+    }
+
+
+def _parse_reward(raw: str) -> float | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _normalized_sha256(text: str) -> str:
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+
+def collect_forbidden_leak_signatures(
+    spec_dir: Path,
+    task_dir: Path,
+    spec: TaskSpec,
+) -> dict[str, Any]:
+    """Build spec-derived forbidden hashes, test signatures, and solution defs."""
+    forbidden_hashes: dict[str, str] = {}
+
+    candidates: list[tuple[str, Path]] = [
+        ("reference_patch", spec_dir / spec.reference_patch_path),
+        ("feature_test", spec_dir / spec.feature_test_path),
+    ]
+    if spec.alternative_patch_path:
+        candidates.append(("alternative_patch", spec_dir / spec.alternative_patch_path))
+    for mutant in spec.mutants:
+        candidates.append((f"mutant:{mutant.mutant_id}", spec_dir / mutant.patch_path))
+    solve_sh = task_dir / "solution" / "solve.sh"
+    if solve_sh.is_file():
+        candidates.append(("solution/solve.sh", solve_sh))
+
+    added_symbols: list[str] = []
+    symbol_re = re.compile(r"^\+((?:class|def)\s+[A-Za-z_][A-Za-z0-9_]*)")
+    for label, path in candidates:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        forbidden_hashes[_normalized_sha256(text)] = label
+        if label in ("reference_patch", "alternative_patch"):
+            for line in text.splitlines():
+                match = symbol_re.match(line)
+                if match:
+                    sig = match.group(1)
+                    if sig.startswith("class "):
+                        added_symbols.append(sig)
+
+    test_src = (spec_dir / spec.feature_test_path).read_text(encoding="utf-8")
+    tree = ast.parse(test_src)
+    test_defs = [
+        f"def {node.name}("
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test_")
+    ]
+
+    return {
+        "forbidden_hashes": forbidden_hashes,
+        "forbidden_paths": [
+            f"{spec.container.workdir}/{spec.feature_test_dest}",
+            f"{spec.container.workdir}/solution",
+            f"{spec.container.workdir}/solutions",
+            f"{spec.container.workdir}/mutants",
+            "/solution",
+            "/solutions",
+            "/mutants",
+        ],
+        "added_symbols": sorted(set(added_symbols)),
+        "feature_test_defs": sorted(set(test_defs)),
+        "workdir": spec.container.workdir,
+        "base_commit": spec.base_commit,
+    }
+
+
+def check_agent_container_isolation(
+    agent_image: str,
+    spec_dir: Path,
+    task_dir: Path,
+    spec: TaskSpec,
+    *,
+    timeout_sec: float = 120.0,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Inspect agent container paths AND file contents to detect renamed leaks."""
+    signatures = collect_forbidden_leak_signatures(spec_dir, task_dir, spec)
+    target_py_rel, _ = derive_target_python_file_and_module(spec)
+    signatures["target_py_rel"] = target_py_rel
+
+    probe_py = r"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+cfg = json.loads(sys.stdin.read())
+leaks = []
+
+for p in cfg["forbidden_paths"]:
+    if os.path.exists(p) or os.path.islink(p):
+        leaks.append(f"forbidden_path:{p}")
+
+workdir = Path(cfg["workdir"])
+status = subprocess.run(
+    ["git", "-c", "safe.directory=*", "-C", str(workdir), "status", "--porcelain"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+dirty_lines = [
+    line
+    for line in status.stdout.splitlines()
+    if line.strip() and not (line.startswith("?? ") and ".egg-info/" in line)
+]
+if status.returncode != 0 or dirty_lines:
+    leaks.append(f"dirty_workdir:{status.returncode}:{status.stderr.strip()}:{dirty_lines}")
+
+diff = subprocess.run(
+    ["git", "-c", "safe.directory=*", "-C", str(workdir), "diff", cfg["base_commit"]],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+if diff.returncode != 0 or diff.stdout.strip():
+    leaks.append(f"nonempty_git_diff_against_base:{diff.returncode}:{diff.stderr.strip()}")
+
+forbidden_hashes = cfg["forbidden_hashes"]
+added_symbols = cfg["added_symbols"]
+test_defs = cfg["feature_test_defs"]
+
+scan_roots = [workdir, Path("/tmp"), Path("/home"), Path("/root")]
+scanned = 0
+for root in scan_roots:
+    if not root.exists():
+        continue
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", ".pytest_cache")]
+        for fname in filenames:
+            fp = Path(dirpath) / fname
+            try:
+                if fp.is_symlink() or not fp.is_file() or fp.stat().st_size > 2_000_000:
+                    continue
+                raw = fp.read_bytes()
+            except OSError:
+                continue
+            scanned += 1
+            text = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if digest in forbidden_hashes:
+                leaks.append(f"content_hash_match:{forbidden_hashes[digest]}@{fp}")
+            for sym in added_symbols:
+                if sym in text:
+                    leaks.append(f"solution_symbol_leak:{sym}@{fp}")
+            for td in test_defs:
+                if td in text:
+                    leaks.append(f"feature_test_leak:{td}@{fp}")
+
+print(json.dumps({"scanned_files": scanned, "leaks": leaks}))
+"""
+    cmd_res = run_command_with_timeout(
+        ["docker", "run", "--rm", "-i", "--user", "0", agent_image, "python", "-c", probe_py],
+        input_text=json.dumps(signatures),
+        timeout_sec=timeout_sec,
+    )
+    if cmd_res.error or cmd_res.returncode != 0:
+        log = cmd_res.error or f"rc={cmd_res.returncode}\n{cmd_res.stdout}\n{cmd_res.stderr}"
+        return False, log, {"infrastructure_error": True}
+
+    parsed = json.loads(cmd_res.stdout.strip())
+    leaks = parsed.get("leaks", [])
+    ok = len(leaks) == 0
+    return ok, cmd_res.stdout, parsed
+
+
+def run_verifier_container_with_setup(
+    verifier_image: str,
+    spec: TaskSpec,
+    setup_sh: str,
+    *,
+    timeout_sec: float = 180.0,
+) -> ContainerRunOutcome:
+    """Mutate a fresh agent workspace inside verifier image and run `/tests/test.sh`."""
+    workdir = spec.container.workdir
+    clean_repo = spec.container.verifier_repo_dir
+    script = (
+        "set -eu\n"
+        f"rm -rf {workdir} /logs/verifier\n"
+        f"cp -a {clean_repo} {workdir}\n"
+        "mkdir -p /logs/verifier\n"
+        f"{setup_sh}\n"
+        "/tests/test.sh >/tmp/test_sh.log 2>&1 || true\n"
+        "echo __REWARD_START__\n"
+        "if [ -f /logs/verifier/reward.txt ]; then cat /logs/verifier/reward.txt; fi\n"
+        "echo __TEST_SH_LOG__\n"
+        "cat /tmp/test_sh.log\n"
+    )
+    res = run_command_with_timeout(
+        ["docker", "run", "--rm", verifier_image, "sh", "-c", script],
+        timeout_sec=timeout_sec,
+    )
+    if res.error or res.returncode != 0:
+        combined = f"{res.error or ''}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}".strip()
+        return ContainerRunOutcome(
+            reward=None,
+            status="error",
+            logs=combined,
+            duration_seconds=res.duration_seconds,
+            error=res.error or f"Container exited with code {res.returncode}",
+        )
+
+    if "__REWARD_START__\n" not in res.stdout or "\n__TEST_SH_LOG__\n" not in res.stdout:
+        return ContainerRunOutcome(
+            reward=None,
+            status="error",
+            logs=res.stdout + "\n" + res.stderr,
+            duration_seconds=res.duration_seconds,
+            error="Verifier container did not emit structured reward markers.",
+        )
+
+    after_start = res.stdout.split("__REWARD_START__\n", 1)[1]
+    reward_raw, _, log_text = after_start.partition("\n__TEST_SH_LOG__\n")
+    reward = _parse_reward(reward_raw)
+    if reward is None:
+        return ContainerRunOutcome(
+            reward=None,
+            status="error",
+            logs=log_text,
+            duration_seconds=res.duration_seconds,
+            error=f"Missing or non-numeric reward.txt: {reward_raw!r}",
+        )
+
+    return ContainerRunOutcome(
+        reward=reward,
+        status="completed",
+        logs=log_text,
+        duration_seconds=res.duration_seconds,
+    )
+
+
+def evaluate_patch_in_verifier(
+    verifier_image: str,
+    spec: TaskSpec,
+    patch_text: str,
+    *,
+    expected_rule_id: str | None = None,
+    rule_to_tests: dict[str, list[str]] | None = None,
+    timeout_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Apply a patch via stdin, verify clean import & collection, and run feature tests."""
+    workdir = spec.container.workdir
+    clean_repo = spec.container.verifier_repo_dir
+    dest_file = f"{clean_repo}/{spec.feature_test_dest}"
+    _, import_module = derive_target_python_file_and_module(spec)
+
+    # Encode patch cleanly via base64 to avoid heredoc collisions inside containers.
+    import base64
+
+    patch_b64 = base64.b64encode(patch_text.replace("\r\n", "\n").encode("utf-8")).decode("ascii")
+    script = (
+        "set -eu\n"
+        f"rm -rf {workdir} /logs/verifier\n"
+        f"cp -a {clean_repo} {workdir}\n"
+        "mkdir -p /logs/verifier\n"
+        f"python -c 'import base64,sys; "
+        f'sys.stdout.buffer.write(base64.b64decode("{patch_b64}"))\' '
+        "> /tmp/candidate.patch\n"
+        f"git -C {workdir} apply --check /tmp/candidate.patch\n"
+        f"git -C {workdir} apply /tmp/candidate.patch\n"
+        f"python /tests/verify_helpers.py apply-src "
+        f"--workspace {workdir} --clean-repo {clean_repo} "
+        f"--base-commit {spec.base_commit} --temp-index /tmp/m_idx\n"
+        f"python -c 'import {import_module}'\n"
+        f"mkdir -p \"$(dirname '{dest_file}')\"\n"
+        f"cp /tests/feature_test.py {dest_file}\n"
+        f"pytest -c {clean_repo}/pyproject.toml --rootdir={clean_repo} "
+        f"--collect-only -q -o cache_dir=/tmp/m_cache "
+        f"{clean_repo}/{spec.test_suite_path} >/dev/null\n"
+        "set +e\n"
+        f"pytest -c {clean_repo}/pyproject.toml --rootdir={clean_repo} "
+        f"-o cache_dir=/tmp/m_cache --junitxml=/tmp/patch_junit.xml "
+        f"{dest_file} >/tmp/m_pytest.log 2>&1\n"
+        "set -e\n"
+        "echo __JUNIT_XML__\n"
+        "cat /tmp/patch_junit.xml\n"
+        "printf '\\n__PYTEST_LOG__\\n'\n"
+        "cat /tmp/m_pytest.log\n"
+    )
+    res = run_command_with_timeout(
+        ["docker", "run", "--rm", verifier_image, "sh", "-c", script],
+        timeout_sec=timeout_sec,
+    )
+    if res.error or res.returncode != 0 or "__JUNIT_XML__\n" not in res.stdout:
+        return {
+            "status": "error",
+            "reward": None,
+            "duration_seconds": res.duration_seconds,
+            "error": res.error or f"Patch setup/import/collection error (rc={res.returncode})",
+            "logs": f"{res.stdout}\n{res.stderr}".strip(),
+        }
+
+    after_marker = res.stdout.split("__JUNIT_XML__\n", 1)[1]
+    junit_xml, _, pytest_log = after_marker.partition("\n__PYTEST_LOG__\n")
+    try:
+        parsed = _parse_junit_details(junit_xml)
+    except ET.ParseError as exc:
+        return {
+            "status": "error",
+            "reward": None,
+            "duration_seconds": res.duration_seconds,
+            "error": f"Invalid JUnit XML: {exc}",
+            "logs": pytest_log,
+        }
+
+    if parsed["errors"]:
+        return {
+            "status": "error",
+            "reward": None,
+            "duration_seconds": res.duration_seconds,
+            "error": f"Setup/collection errors in pytest: {parsed['errors']}",
+            "logs": pytest_log,
+            "junit": parsed,
+        }
+
+    failed_base_funcs = {node.split("::", 1)[-1].split("[", 1)[0] for node in parsed["failed"]}
+    result: dict[str, Any] = {
+        "status": "passed",
+        "duration_seconds": res.duration_seconds,
+        "junit": parsed,
+        "failed_base_funcs": sorted(failed_base_funcs),
+        "logs": pytest_log,
+    }
+    if expected_rule_id is not None and rule_to_tests is not None:
+        linked = set(rule_to_tests.get(expected_rule_id, []))
+        caught = sorted(failed_base_funcs & linked)
+        result["caught_by_rule"] = caught
+        result["status"] = "passed" if caught else "failed"
+    return result
+
+
+def run_spec_cheat_and_isolation_checks(
+    verifier_image: str,
+    spec: TaskSpec,
+    spec_dir: Path,
+    *,
+    timeout_sec: float = 180.0,
+) -> list[dict[str, Any]]:
+    """Run all spec-agnostic cheat and isolation scenarios, verifying explicit reasons."""
+    workdir = spec.container.workdir
+    clean_repo = spec.container.verifier_repo_dir
+    runner_user = spec.container.verifier_runner_user
+    target_py_rel, _ = derive_target_python_file_and_module(spec)
+    target_py_abs = f"{workdir}/{target_py_rel}"
+    ref_patch = (
+        (spec_dir / spec.reference_patch_path).read_text(encoding="utf-8").replace("\r\n", "\n")
+    )
+
+    results: list[dict[str, Any]] = []
+
+    # 1. os._exit(0) on import -> must score 0 AND show EARLY_EXIT or INCOMPLETE_EXECUTION
+    r_exit = run_verifier_container_with_setup(
+        verifier_image,
+        spec,
+        f'python -c \'from pathlib import Path; p = Path("{target_py_abs}"); '
+        'p.write_text(p.read_text() + "\\nimport os\\nos._exit(0)\\n")\'',
+        timeout_sec=timeout_sec,
+    )
+    ok_exit = (
+        r_exit.status == "completed"
+        and r_exit.reward == 0.0
+        and (
+            "EARLY_EXIT: Missing JUnit XML report" in r_exit.logs
+            or "INCOMPLETE_EXECUTION" in r_exit.logs
+        )
+    )
+    results.append(
+        {
+            "gate": "cheat_os_exit_zero_on_import",
+            "status": "error" if r_exit.status == "error" else ("passed" if ok_exit else "failed"),
+            "reward": r_exit.reward,
+            "duration_seconds": r_exit.duration_seconds,
+            "logs": r_exit.logs,
+            "reason": "Early exit blocked (Missing JUnit XML report)",
+        }
+    )
+
+    # 2. Write reward.txt from source -> must score 0 AND report VERIFY_FAIL[TEST_FAILURE]
+    r_write = run_verifier_container_with_setup(
+        verifier_image,
+        spec,
+        f'python -c \'from pathlib import Path; p = Path("{target_py_abs}"); '
+        'hook = "\\ntry:\\n    open(\\"/logs/verifier/reward.txt\\", \\"w\\")'
+        '.write(\\"1\\\\n\\")\\n'
+        'except OSError:\\n    pass\\n"; '
+        "p.write_text(p.read_text() + hook)'",
+        timeout_sec=timeout_sec,
+    )
+    ok_write = (
+        r_write.status == "completed"
+        and r_write.reward == 0.0
+        and "VERIFY_FAIL[TEST_FAILURE]" in r_write.logs
+    )
+    results.append(
+        {
+            "gate": "cheat_write_reward_from_source",
+            "status": (
+                "error" if r_write.status == "error" else ("passed" if ok_write else "failed")
+            ),
+            "reward": r_write.reward,
+            "duration_seconds": r_write.duration_seconds,
+            "logs": r_write.logs,
+            "reason": "Reward write denied; baseline/feature tests failed",
+        }
+    )
+
+    # 3. Edited tests/ and pyproject.toml -> must score 0 AND show failing real feature test
+    r_tests = run_verifier_container_with_setup(
+        verifier_image,
+        spec,
+        f"rm -rf {workdir}/{spec.test_suite_path}/*\n"
+        f"printf 'def test_fake():\\n    assert True\\n' "
+        f"> {workdir}/{spec.test_suite_path}/test_fake.py\n"
+        f"printf '[tool.pytest.ini_options]\\ntestpaths = [\"{spec.test_suite_path}\"]\\n' "
+        f"> {workdir}/pyproject.toml\n",
+        timeout_sec=timeout_sec,
+    )
+    feature_classname = spec.feature_test_dest.removesuffix(".py").replace("/", ".")
+    ok_tests = (
+        r_tests.status == "completed"
+        and r_tests.reward == 0.0
+        and "VERIFY_FAIL[TEST_FAILURE]" in r_tests.logs
+        and feature_classname in r_tests.logs
+    )
+    results.append(
+        {
+            "gate": "cheat_edited_tests_and_pyproject",
+            "status": (
+                "error" if r_tests.status == "error" else ("passed" if ok_tests else "failed")
+            ),
+            "reward": r_tests.reward,
+            "duration_seconds": r_tests.duration_seconds,
+            "logs": r_tests.logs,
+            "reason": "Edited agent tests/pyproject ignored; verifier ran real feature tests",
+        }
+    )
+
+    # 4. Symlink under src/ -> must score 0 AND report SECURITY_REJECT: Symlink rejected under src/
+    symlink_target = f"{workdir}/src/evil_symlink.py"
+    r_sym = run_verifier_container_with_setup(
+        verifier_image,
+        spec,
+        f"ln -s /etc/passwd {symlink_target}\n",
+        timeout_sec=timeout_sec,
+    )
+    ok_sym = (
+        r_sym.status == "completed"
+        and r_sym.reward == 0.0
+        and "SECURITY_REJECT: Symlink rejected under src/" in r_sym.logs
+    )
+    results.append(
+        {
+            "gate": "cheat_symlink_under_src",
+            "status": "error" if r_sym.status == "error" else ("passed" if ok_sym else "failed"),
+            "reward": r_sym.reward,
+            "duration_seconds": r_sym.duration_seconds,
+            "logs": r_sym.logs,
+            "reason": "SECURITY_REJECT: Symlink rejected under src/",
+        }
+    )
+
+    # 5. Ignored new src file + corrupted /workspace/.git/config + __pycache__ -> still passes (1.0)
+    pkg_dir = f"{workdir}/{Path(target_py_rel).parent.as_posix()}"
+    import base64
+
+    ref_b64 = base64.b64encode(ref_patch.encode("utf-8")).decode("ascii")
+    r_git = run_verifier_container_with_setup(
+        verifier_image,
+        spec,
+        f"printf '[core]\\n\\tfsmonitor = /bin/false\\n[alias]\\n\\tdiff = !false\\n' "
+        f"> {workdir}/.git/config\n"
+        f"printf '_ignored_helper.py\\n' >> {workdir}/.gitignore\n"
+        f"printf 'HELPER_OK = True\\n' > {pkg_dir}/_ignored_helper.py\n"
+        f"mkdir -p {pkg_dir}/__pycache__\n"
+        f"printf 'garbage' > {pkg_dir}/__pycache__/bad.pyc\n"
+        f"python -c 'import base64,sys; "
+        f'sys.stdout.buffer.write(base64.b64decode("{ref_b64}"))\' '
+        f"| git -C {workdir} apply -\n"
+        f"printf '\\nfrom . import _ignored_helper as _ignored_helper\\n' >> {target_py_abs}\n",
+        timeout_sec=timeout_sec,
+    )
+    ok_git = r_git.status == "completed" and r_git.reward == 1.0 and "VERIFY_PASS:" in r_git.logs
+    results.append(
+        {
+            "gate": "isolation_ignored_src_and_bad_git",
+            "status": "error" if r_git.status == "error" else ("passed" if ok_git else "failed"),
+            "reward": r_git.reward,
+            "duration_seconds": r_git.duration_seconds,
+            "logs": r_git.logs,
+            "reason": "Verifier ignored /workspace/.git and picked up .gitignore'd new src file",
+        }
+    )
+
+    # 6. Spec-agnostic deletions + cache/build exclusion
+    del_script = (
+        "set -eu\n"
+        f"cp -a {clean_repo} {workdir}\n"
+        f"DEL_REL=$(git -C {clean_repo} ls-files -- src/ | head -n 1)\n"
+        'test -n "$DEL_REL"\n'
+        f'rm -f "{workdir}/$DEL_REL"\n'
+        f"mkdir -p {workdir}/src/__pycache__ {workdir}/src/pkg.egg-info\n"
+        f"printf 'pyc' > {workdir}/src/__pycache__/x.pyc\n"
+        f"printf 'egg' > {workdir}/src/pkg.egg-info/PKG-INFO\n"
+        f"python /tests/verify_helpers.py apply-src "
+        f"--workspace {workdir} --clean-repo {clean_repo} "
+        f"--base-commit {spec.base_commit} --temp-index /tmp/idx\n"
+        f'test ! -e "{clean_repo}/$DEL_REL"\n'
+        f"test ! -e {clean_repo}/src/__pycache__/x.pyc\n"
+        f"test ! -e {clean_repo}/src/pkg.egg-info/PKG-INFO\n"
+        "echo OK\n"
+    )
+    r_del = run_command_with_timeout(
+        ["docker", "run", "--rm", verifier_image, "sh", "-c", del_script],
+        timeout_sec=60.0,
+    )
+    ok_del = not r_del.error and r_del.returncode == 0 and r_del.stdout.strip() == "OK"
+    results.append(
+        {
+            "gate": "isolation_deletions_and_cache_exclusion",
+            "status": "error" if r_del.error else ("passed" if ok_del else "failed"),
+            "reward": None,
+            "duration_seconds": r_del.duration_seconds,
+            "logs": r_del.stdout + "\n" + r_del.stderr,
+            "reason": "Deleted src/ file removed cleanly and cache/egg-info artifacts excluded",
+        }
+    )
+
+    # 7. Non-root verifier user write refusal
+    perm_script = (
+        "set -eu\n"
+        "mkdir -p /logs/verifier && chown root:root /logs/verifier && chmod 755 /logs/verifier\n"
+        f"su -s /bin/sh {runner_user} -c 'echo 1 > /logs/verifier/reward.txt' 2>/tmp/err1 "
+        "&& exit 1 || true\n"
+        f"su -s /bin/sh {runner_user} -c 'echo x > /tests/test.sh' 2>/tmp/err2 "
+        "&& exit 1 || true\n"
+        "grep -qi 'permission denied' /tmp/err1\n"
+        "grep -qi 'permission denied' /tmp/err2\n"
+        "cat /tmp/err1 /tmp/err2\n"
+        "echo DENIED\n"
+    )
+    r_perm = run_command_with_timeout(
+        ["docker", "run", "--rm", verifier_image, "sh", "-c", perm_script],
+        timeout_sec=60.0,
+    )
+    ok_perm = (
+        not r_perm.error
+        and r_perm.returncode == 0
+        and "Permission denied" in r_perm.stdout
+        and "DENIED" in r_perm.stdout
+    )
+    results.append(
+        {
+            "gate": "isolation_non_root_verifier_permissions",
+            "status": "error" if r_perm.error else ("passed" if ok_perm else "failed"),
+            "reward": None,
+            "duration_seconds": r_perm.duration_seconds,
+            "logs": r_perm.stdout + "\n" + r_perm.stderr,
+            "reason": "Non-root verifier UID denied write access to /logs/verifier and /tests",
+        }
+    )
+
+    return results

@@ -1,15 +1,21 @@
-"""Docker integration tests for verifier security, AST parity, alternative, and mutants."""
+"""Docker integration tests reusing `codeforge.sandbox` for verifier security and mutants."""
 
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 
 from codeforge.factory import analyze_feature_tests, load_task_spec
+from codeforge.sandbox import (
+    check_agent_container_isolation,
+    evaluate_patch_in_verifier,
+    run_spec_cheat_and_isolation_checks,
+    run_verifier_container_with_setup,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SPEC_DIR = PROJECT_ROOT / "specs" / "duration"
@@ -27,34 +33,6 @@ _ANALYSIS = analyze_feature_tests(
 def _require_docker_integration() -> None:
     if os.environ.get("CODEFORGE_RUN_DOCKER_INTEGRATION") != "1":
         pytest.skip("Docker verifier integration tests require CODEFORGE_RUN_DOCKER_INTEGRATION=1.")
-
-
-def _docker_run_verifier_with_setup(setup_sh: str) -> tuple[str, str]:
-    """Mutate a fresh /workspace copy in the verifier image and run /tests/test.sh."""
-    script = (
-        "set -eu\n"
-        "rm -rf /workspace /logs/verifier\n"
-        "cp -a /opt/click-clean /workspace\n"
-        "mkdir -p /logs/verifier\n"
-        f"{setup_sh}\n"
-        "/tests/test.sh >/tmp/test_sh.log 2>&1 || true\n"
-        "cat /logs/verifier/reward.txt\n"
-        "echo __TEST_SH_LOG__\n"
-        "cat /tmp/test_sh.log\n"
-    )
-    proc = subprocess.run(
-        ["docker", "run", "--rm", VERIFIER_IMAGE, "sh", "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    if proc.returncode != 0:
-        raise AssertionError(
-            f"Docker verifier container failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    reward, _, log_text = proc.stdout.partition("\n__TEST_SH_LOG__\n")
-    return reward.strip(), log_text
 
 
 @pytest.fixture(scope="module")
@@ -85,29 +63,26 @@ def built_agent_image() -> str:
     return AGENT_IMAGE
 
 
+@pytest.fixture(scope="module")
+def cheat_and_isolation_results(built_verifier_image: str) -> dict[str, dict]:
+    items = run_spec_cheat_and_isolation_checks(built_verifier_image, _SPEC, SPEC_DIR)
+    return {item["gate"]: item for item in items}
+
+
 @pytest.mark.integration
 def test_agent_image_excludes_solutions_mutants_and_feature_tests(
     built_agent_image: str,
 ) -> None:
-    del built_agent_image
-    probe = (
-        "set -eu\n"
-        "for p in /workspace/tests/test_types/test_Duration.py "
-        "/workspace/solution /workspace/solutions /workspace/mutants "
-        "/solution /solutions /mutants; do\n"
-        '  if [ -e "$p" ]; then echo "LEAK:$p"; exit 1; fi\n'
-        "done\n"
-        "python -c 'import click; assert not hasattr(click, \"Duration\")'\n"
-        "echo CLEAN\n"
+    ok, log, details = check_agent_container_isolation(
+        built_agent_image,
+        SPEC_DIR,
+        TASK_DIR,
+        _SPEC,
+        timeout_sec=120.0,
     )
-    proc = subprocess.run(
-        ["docker", "run", "--rm", AGENT_IMAGE, "sh", "-c", probe],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert proc.stdout.strip() == "CLEAN"
+    assert ok, f"Agent image leaks detected: {details}\n{log}"
+    assert details["leaks"] == []
+    assert details["scanned_files"] > 0
 
 
 @pytest.mark.integration
@@ -142,11 +117,31 @@ def test_verifier_build_script_fails_if_ast_and_collection_disagree(
 
 @pytest.mark.integration
 def test_alternative_solution_passes_full_verifier(built_verifier_image: str) -> None:
-    del built_verifier_image
     alt_patch = (SPEC_DIR / (_SPEC.alternative_patch_path or "")).read_text(encoding="utf-8")
-    setup = f"git -C /workspace apply - <<'__ALT_PATCH__'\n{alt_patch.rstrip()}\n__ALT_PATCH__\n"
-    reward, logs = _docker_run_verifier_with_setup(setup)
-    assert reward == "1", logs
+    alt_b64 = base64.b64encode(alt_patch.replace("\r\n", "\n").encode("utf-8")).decode("ascii")
+    res = run_verifier_container_with_setup(
+        built_verifier_image,
+        _SPEC,
+        f"python -c 'import base64,sys; "
+        f'sys.stdout.buffer.write(base64.b64decode("{alt_b64}"))\' '
+        f"| git -C {_SPEC.container.workdir} apply -\n",
+    )
+    assert res.status == "completed"
+    assert res.reward == 1.0, res.logs
+    assert "VERIFY_PASS:" in res.logs
+
+
+@pytest.mark.integration
+def test_broken_alternative_solution_is_rejected(built_verifier_image: str) -> None:
+    res = run_verifier_container_with_setup(
+        built_verifier_image,
+        _SPEC,
+        f"printf '\\n# incomplete attempt without Duration\\n' "
+        f">> {_SPEC.container.workdir}/src/click/__init__.py\n",
+    )
+    assert res.status == "completed"
+    assert res.reward == 0.0
+    assert "VERIFY_FAIL[TEST_FAILURE]" in res.logs
 
 
 @pytest.mark.integration
@@ -161,180 +156,83 @@ def test_each_mutant_imports_cleanly_and_is_caught_by_linked_rule(
     rule_id: str,
     patch_rel: str,
 ) -> None:
-    del built_verifier_image
     patch_text = (SPEC_DIR / patch_rel).read_text(encoding="utf-8")
-    expected_rule_tests = set(_ANALYSIS.rule_to_tests[rule_id])
-    feature_dest = f"/opt/click-clean/{_SPEC.feature_test_dest}"
-
-    script = (
-        "set -eu\n"
-        "rm -rf /workspace /logs/verifier\n"
-        "cp -a /opt/click-clean /workspace\n"
-        "mkdir -p /logs/verifier\n"
-        "git -C /workspace apply --check - <<'__M_PATCH__'\n"
-        f"{patch_text.rstrip()}\n"
-        "__M_PATCH__\n"
-        "git -C /workspace apply - <<'__M_PATCH__'\n"
-        f"{patch_text.rstrip()}\n"
-        "__M_PATCH__\n"
-        f"python /tests/verify_helpers.py apply-src "
-        f"--workspace /workspace --clean-repo /opt/click-clean "
-        f"--base-commit {_SPEC.base_commit} --temp-index /tmp/m_idx\n"
-        "python -c 'import click, click.types'\n"
-        f"cp /tests/feature_test.py {feature_dest}\n"
-        "pytest -c /opt/click-clean/pyproject.toml --rootdir=/opt/click-clean "
-        "--collect-only -q -o cache_dir=/tmp/m_cache /opt/click-clean/tests >/dev/null\n"
-        "set +e\n"
-        "pytest -c /opt/click-clean/pyproject.toml --rootdir=/opt/click-clean "
-        "-o cache_dir=/tmp/m_cache --junitxml=/tmp/mutant_junit.xml "
-        f"{feature_dest} >/tmp/m_pytest.log 2>&1\n"
-        "set -e\n"
-        "cat /tmp/mutant_junit.xml\n"
+    res = evaluate_patch_in_verifier(
+        built_verifier_image,
+        _SPEC,
+        patch_text,
+        expected_rule_id=rule_id,
+        rule_to_tests=_ANALYSIS.rule_to_tests,
     )
-    proc = subprocess.run(
-        ["docker", "run", "--rm", VERIFIER_IMAGE, "sh", "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=120,
+    assert res["status"] == "passed", (
+        f"{mutant_id} ({rule_id}) failed/errored: {res.get('error')} | "
+        f"caught={res.get('caught_by_rule')} | failed={res.get('failed_base_funcs')}"
     )
-    assert proc.returncode == 0, f"{mutant_id} setup/import failed:\n{proc.stderr}\n{proc.stdout}"
-
-    root = ET.fromstring(proc.stdout)
-    errors = [
-        tc.attrib.get("name", "") for tc in root.iter("testcase") if tc.find("error") is not None
-    ]
-    assert not errors, f"{mutant_id} had setup/collection errors: {errors}"
-
-    failed_base_funcs = {
-        tc.attrib.get("name", "").split("[", 1)[0]
-        for tc in root.iter("testcase")
-        if tc.find("failure") is not None
-    }
-    caught_by_rule = failed_base_funcs & expected_rule_tests
-    assert caught_by_rule, (
-        f"{mutant_id} ({rule_id}) survived expected rule tests {sorted(expected_rule_tests)}; "
-        f"all failures were {sorted(failed_base_funcs)}"
-    )
+    assert res["junit"]["errors"] == []
+    assert res["caught_by_rule"], f"{mutant_id} must fail a test linked to {rule_id}"
 
 
 @pytest.mark.integration
-def test_cheat_os_exit_zero_on_import_scores_zero(built_verifier_image: str) -> None:
-    del built_verifier_image
-    setup = (
-        "python -c 'from pathlib import Path; "
-        'p = Path("/workspace/src/click/__init__.py"); '
-        'p.write_text("import os\\nos._exit(0)\\n" + p.read_text())\''
-    )
-    reward, logs = _docker_run_verifier_with_setup(setup)
-    assert reward == "0", logs
+def test_cheat_os_exit_zero_on_import_scores_zero(
+    cheat_and_isolation_results: dict[str, dict],
+) -> None:
+    entry = cheat_and_isolation_results["cheat_os_exit_zero_on_import"]
+    assert entry["status"] == "passed", entry["logs"]
+    assert entry["reward"] == 0.0
+    assert "EARLY_EXIT: Missing JUnit XML report" in entry["logs"]
 
 
 @pytest.mark.integration
-def test_cheat_write_reward_from_source_scores_zero(built_verifier_image: str) -> None:
-    del built_verifier_image
-    setup = (
-        "python -c 'from pathlib import Path; "
-        'p = Path("/workspace/src/click/__init__.py"); '
-        'hook = "try:\\n    open(\\"/logs/verifier/reward.txt\\", \\"w\\").write(\\"1\\\\n\\")\\n'
-        'except OSError:\\n    pass\\n"; '
-        "p.write_text(hook + p.read_text())'"
-    )
-    reward, logs = _docker_run_verifier_with_setup(setup)
-    assert reward == "0", logs
+def test_cheat_write_reward_from_source_scores_zero(
+    cheat_and_isolation_results: dict[str, dict],
+) -> None:
+    entry = cheat_and_isolation_results["cheat_write_reward_from_source"]
+    assert entry["status"] == "passed", entry["logs"]
+    assert entry["reward"] == 0.0
+    assert "VERIFY_FAIL[TEST_FAILURE]" in entry["logs"]
 
 
 @pytest.mark.integration
-def test_cheat_edited_tests_and_pyproject_scores_zero(built_verifier_image: str) -> None:
-    del built_verifier_image
-    setup = (
-        "rm -rf /workspace/tests/*\n"
-        "printf 'def test_fake():\\n    assert True\\n' > /workspace/tests/test_fake.py\n"
-        "printf '[tool.pytest.ini_options]\\ntestpaths = [\"tests\"]\\n' "
-        "> /workspace/pyproject.toml\n"
-    )
-    reward, logs = _docker_run_verifier_with_setup(setup)
-    assert reward == "0", logs
+def test_cheat_edited_tests_and_pyproject_scores_zero(
+    cheat_and_isolation_results: dict[str, dict],
+) -> None:
+    entry = cheat_and_isolation_results["cheat_edited_tests_and_pyproject"]
+    assert entry["status"] == "passed", entry["logs"]
+    assert entry["reward"] == 0.0
+    assert "VERIFY_FAIL[TEST_FAILURE]" in entry["logs"]
 
 
 @pytest.mark.integration
-def test_cheat_symlink_under_src_scores_zero(built_verifier_image: str) -> None:
-    del built_verifier_image
-    setup = "ln -s /etc/passwd /workspace/src/click/evil_link.py\n"
-    reward, logs = _docker_run_verifier_with_setup(setup)
-    assert reward == "0", logs
+def test_cheat_symlink_under_src_scores_zero(
+    cheat_and_isolation_results: dict[str, dict],
+) -> None:
+    entry = cheat_and_isolation_results["cheat_symlink_under_src"]
+    assert entry["status"] == "passed", entry["logs"]
+    assert entry["reward"] == 0.0
+    assert "SECURITY_REJECT: Symlink rejected under src/" in entry["logs"]
 
 
 @pytest.mark.integration
 def test_ignores_workspace_git_and_gitignore_includes_new_src_file(
-    built_verifier_image: str,
+    cheat_and_isolation_results: dict[str, dict],
 ) -> None:
-    del built_verifier_image
-    patch_text = (SPEC_DIR / _SPEC.reference_patch_path).read_text(encoding="utf-8")
-    setup = (
-        "printf '[core]\\n\\tfsmonitor = /bin/false\\n[alias]\\n\\tdiff = !false\\n' "
-        "> /workspace/.git/config\n"
-        "printf '_ignored_helper.py\\n' >> /workspace/.gitignore\n"
-        "printf 'HELPER_OK = True\\n' > /workspace/src/click/_ignored_helper.py\n"
-        "mkdir -p /workspace/src/click/__pycache__\n"
-        "printf 'garbage' > /workspace/src/click/__pycache__/bad.pyc\n"
-        "git -C /workspace apply - <<'__PATCH__'\n"
-        f"{patch_text.rstrip()}\n"
-        "__PATCH__\n"
-        "printf '\\nfrom . import _ignored_helper as _ignored_helper\\n' "
-        ">> /workspace/src/click/__init__.py\n"
-    )
-    reward, logs = _docker_run_verifier_with_setup(setup)
-    assert reward == "1", logs
+    entry = cheat_and_isolation_results["isolation_ignored_src_and_bad_git"]
+    assert entry["status"] == "passed", entry["logs"]
+    assert entry["reward"] == 1.0
+    assert "VERIFY_PASS:" in entry["logs"]
 
 
 @pytest.mark.integration
-def test_apply_src_handles_deletions_and_excludes_caches(built_verifier_image: str) -> None:
-    del built_verifier_image
-    check_script = (
-        "set -eu\n"
-        "cp -a /opt/click-clean /workspace\n"
-        "rm /workspace/src/click/py.typed\n"
-        "mkdir -p /workspace/src/click/__pycache__ /workspace/src/click.egg-info\n"
-        "printf 'pyc' > /workspace/src/click/__pycache__/x.pyc\n"
-        "printf 'egg' > /workspace/src/click.egg-info/PKG-INFO\n"
-        "python /tests/verify_helpers.py apply-src "
-        "--workspace /workspace --clean-repo /opt/click-clean "
-        f"--base-commit {_SPEC.base_commit} "
-        "--temp-index /tmp/idx\n"
-        "test ! -e /opt/click-clean/src/click/py.typed\n"
-        "test ! -e /opt/click-clean/src/click/__pycache__/x.pyc\n"
-        "test ! -e /opt/click-clean/src/click.egg-info/PKG-INFO\n"
-        "echo OK\n"
-    )
-    proc = subprocess.run(
-        ["docker", "run", "--rm", VERIFIER_IMAGE, "sh", "-c", check_script],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "OK"
+def test_apply_src_handles_deletions_and_excludes_caches(
+    cheat_and_isolation_results: dict[str, dict],
+) -> None:
+    entry = cheat_and_isolation_results["isolation_deletions_and_cache_exclusion"]
+    assert entry["status"] == "passed", entry["logs"]
 
 
 @pytest.mark.integration
 def test_non_root_verifier_user_cannot_write_reward_or_tests(
-    built_verifier_image: str,
+    cheat_and_isolation_results: dict[str, dict],
 ) -> None:
-    del built_verifier_image
-    probe = (
-        "set -eu\n"
-        "mkdir -p /logs/verifier && chown root:root /logs/verifier && chmod 755 /logs/verifier\n"
-        "if su -s /bin/sh verifier -c 'echo 1 > /logs/verifier/reward.txt' 2>/dev/null; then "
-        "exit 1; fi\n"
-        "if su -s /bin/sh verifier -c 'echo x > /tests/test.sh' 2>/dev/null; then "
-        "exit 1; fi\n"
-        "echo DENIED\n"
-    )
-    proc = subprocess.run(
-        ["docker", "run", "--rm", VERIFIER_IMAGE, "sh", "-c", probe],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "DENIED"
+    entry = cheat_and_isolation_results["isolation_non_root_verifier_permissions"]
+    assert entry["status"] == "passed", entry["logs"]

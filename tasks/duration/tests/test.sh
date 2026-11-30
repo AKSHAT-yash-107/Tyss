@@ -29,6 +29,7 @@ if ! python /tests/verify_helpers.py apply-src \
     exit 0
 fi
 
+mkdir -p "$(dirname '/opt/click-clean/tests/test_types/test_Duration.py')"
 cp /tests/feature_test.py "/opt/click-clean/tests/test_types/test_Duration.py"
 chmod 644 "/opt/click-clean/tests/test_types/test_Duration.py"
 
@@ -44,6 +45,12 @@ su -s /bin/sh verifier -c "cd '/opt/click-clean' \
     --junitxml='$PYTEST_REPORT_DIR/junit.xml' '/opt/click-clean/tests'"
 PYTEST_EC=$?
 set -e
+
+if [ -f "$PYTEST_REPORT_DIR/junit.xml" ] && [ ! -L "$PYTEST_REPORT_DIR/junit.xml" ]; then
+    cp "$PYTEST_REPORT_DIR/junit.xml" /logs/verifier/junit.xml
+    chown root:root /logs/verifier/junit.xml
+    chmod 644 /logs/verifier/junit.xml
+fi
 
 if python /tests/verify_helpers.py verify-report \
     --pytest-exit-code "$PYTEST_EC" \

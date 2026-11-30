@@ -23,6 +23,7 @@ RUN mkdir -p /tmp/baseline-cache /tmp/feature-cache \
         --junitxml=/opt/baseline-junit.xml \
         -o cache_dir=/tmp/baseline-cache \
         -q /opt/click-clean/tests \
+    && mkdir -p "$(dirname '/opt/click-clean/tests/test_types/test_Duration.py')" \
     && cp /tests/feature_test.py /opt/click-clean/tests/test_types/test_Duration.py \
     && PYTHONDONTWRITEBYTECODE=1 python /tests/verify_helpers.py record-expected \
         --repo /opt/click-clean \
