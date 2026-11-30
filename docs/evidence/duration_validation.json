@@ -1,0 +1,492 @@
+{
+  "task_name": "codeforge/duration",
+  "spec_dir": "<REPO_ROOT>\\specs\\duration",
+  "output_dir": "<REPO_ROOT>\\tasks\\duration",
+  "git_commit": "3d2b97eba83ca035bae1af84635c940c1ddfa439",
+  "git_dirty": false,
+  "timestamp_utc": "20261130T104340Z",
+  "tool_versions": {
+    "codeforge": "0.1.0",
+    "python": "3.13.7",
+    "git": "git version 2.42.0.windows.2",
+    "pytest": "pytest 9.2.0",
+    "docker_client": "29.0.1",
+    "docker_server": "29.0.1",
+    "uv": "uv 0.13.10 (e3e7c1eac 2026-11-24 x86_64-pc-windows-msvc)",
+    "harbor": "0.25.0"
+  },
+  "total_duration_seconds": 473.72267579997424,
+  "overall_status": "passed",
+  "failed_gates": [],
+  "gates": [
+    {
+      "gate": "spec_validation",
+      "category": "spec",
+      "status": "passed",
+      "reward": null,
+      "duration_seconds": 0.01605769997695461,
+      "log_path": "logs/spec_validation.log",
+      "details": {
+        "rules": 8,
+        "expected_feature_tests": 89,
+        "mutants": [
+          "M1",
+          "M2",
+          "M3",
+          "M4",
+          "M4_order",
+          "M4_overflow",
+          "M4_invalid",
+          "M5",
+          "M6",
+          "M7"
+        ]
+      }
+    },
+    {
+      "gate": "determinism",
+      "category": "build",
+      "status": "passed",
+      "reward": null,
+      "duration_seconds": 0.06639359996188432,
+      "log_path": "logs/determinism.log",
+      "details": {
+        "file_hashes": {
+          "environment/Dockerfile": "0b89da357ff68ce816dd24f28ac135fc38a3b3d9d688793e9dd8ba25803eecea",
+          "instruction.md": "9a96eea02fa749c3645f947100eb72a829e9b4d73d6f03f8e29d3635e2d33469",
+          "solution/solve.sh": "4fc65d626b31c16d9ac9a64ae3b5aeca991c43153bc377ac4aad985f086a4706",
+          "task.toml": "cba68b0f603c63b867f44753e739e3db9721d186401a9a0993f2e53421e8ed78",
+          "tests/Dockerfile": "c6e7656cbb43b251d16ae7a5675a14676a1c41720eca46494ab9c23a3e301174",
+          "tests/test.sh": "6f13a4670d2c9cf183041436f03f85c840d0269fa25df40cba8b3b9c8b296a44",
+          "tests/test_duration.py": "79903172fcb86ae7d6f04a4e79b5685589041b359d69903a1a4c14d80e583ff4",
+          "tests/verify_helpers.py": "a4fa7c4ec2665df923f9475961af453b34d4b11b7080520f0e4d5e30c0d3dac6"
+        },
+        "identical": true
+      }
+    },
+    {
+      "gate": "harbor_lint",
+      "category": "lint",
+      "status": "passed",
+      "reward": null,
+      "duration_seconds": 5.330541999952402,
+      "log_path": "logs/harbor_lint.log",
+      "details": {
+        "default_rc": 0,
+        "all_rc": 0
+      }
+    },
+    {
+      "gate": "agent_isolation",
+      "category": "security",
+      "status": "passed",
+      "reward": null,
+      "duration_seconds": 2.6357595999725163,
+      "log_path": "logs/agent_isolation.log",
+      "details": {
+        "scanned_files": 186,
+        "leaks": []
+      }
+    },
+    {
+      "gate": "verifier_build",
+      "category": "docker",
+      "status": "passed",
+      "reward": null,
+      "duration_seconds": 1.990058199968189,
+      "log_path": "logs/verifier_build.log",
+      "details": {
+        "returncode": 0,
+        "error": null
+      }
+    },
+    {
+      "gate": "nop_1",
+      "category": "harbor",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 60.12551729998086,
+      "log_path": "logs/nop_1.log",
+      "details": {
+        "expected_reward": 0.0,
+        "passed_count": 2434,
+        "failed_count": 89,
+        "error_count": 0,
+        "skipped_count": 25
+      }
+    },
+    {
+      "gate": "nop_2",
+      "category": "harbor",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 49.622329400037415,
+      "log_path": "logs/nop_2.log",
+      "details": {
+        "expected_reward": 0.0,
+        "passed_count": 2434,
+        "failed_count": 89,
+        "error_count": 0,
+        "skipped_count": 25
+      }
+    },
+    {
+      "gate": "nop_3",
+      "category": "harbor",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 41.136219699983485,
+      "log_path": "logs/nop_3.log",
+      "details": {
+        "expected_reward": 0.0,
+        "passed_count": 2434,
+        "failed_count": 89,
+        "error_count": 0,
+        "skipped_count": 25
+      }
+    },
+    {
+      "gate": "nop_consistency",
+      "category": "harbor",
+      "status": "passed",
+      "reward": null,
+      "duration_seconds": 0.0012881000293418765,
+      "log_path": "logs/nop_consistency.log",
+      "details": {
+        "runs_compared": 3,
+        "passed_count": 2434,
+        "failed_count": 89,
+        "mismatch_runs": []
+      }
+    },
+    {
+      "gate": "oracle_1",
+      "category": "harbor",
+      "status": "passed",
+      "reward": 1.0,
+      "duration_seconds": 41.941430200007744,
+      "log_path": "logs/oracle_1.log",
+      "details": {
+        "expected_reward": 1.0,
+        "passed_count": 2523,
+        "failed_count": 0,
+        "error_count": 0,
+        "skipped_count": 25
+      }
+    },
+    {
+      "gate": "oracle_2",
+      "category": "harbor",
+      "status": "passed",
+      "reward": 1.0,
+      "duration_seconds": 43.168198200000916,
+      "log_path": "logs/oracle_2.log",
+      "details": {
+        "expected_reward": 1.0,
+        "passed_count": 2523,
+        "failed_count": 0,
+        "error_count": 0,
+        "skipped_count": 25
+      }
+    },
+    {
+      "gate": "oracle_3",
+      "category": "harbor",
+      "status": "passed",
+      "reward": 1.0,
+      "duration_seconds": 44.34056570002576,
+      "log_path": "logs/oracle_3.log",
+      "details": {
+        "expected_reward": 1.0,
+        "passed_count": 2523,
+        "failed_count": 0,
+        "error_count": 0,
+        "skipped_count": 25
+      }
+    },
+    {
+      "gate": "oracle_consistency",
+      "category": "harbor",
+      "status": "passed",
+      "reward": null,
+      "duration_seconds": 0.001274299982469529,
+      "log_path": "logs/oracle_consistency.log",
+      "details": {
+        "runs_compared": 3,
+        "passed_count": 2523,
+        "failed_count": 0,
+        "mismatch_runs": []
+      }
+    },
+    {
+      "gate": "alternative",
+      "category": "solution",
+      "status": "passed",
+      "reward": 1.0,
+      "duration_seconds": 8.442663400026504,
+      "log_path": "logs/alternative.log",
+      "details": {}
+    },
+    {
+      "gate": "mutant:M1",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 13.804332899919245,
+      "log_path": "logs/mutant_M1.log",
+      "details": {
+        "rule_id": "R1",
+        "caught_by_rule": [
+          "test_export_and_type_identity"
+        ],
+        "failed_base_funcs": [
+          "test_export_and_type_identity",
+          "test_to_info_dict"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "mutant:M2",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 13.573833099973854,
+      "log_path": "logs/mutant_M2.log",
+      "details": {
+        "rule_id": "R2",
+        "caught_by_rule": [
+          "test_constructor_validation"
+        ],
+        "failed_base_funcs": [
+          "test_constructor_validation"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "mutant:M3",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 14.553367999964394,
+      "log_path": "logs/mutant_M3.log",
+      "details": {
+        "rule_id": "R3",
+        "caught_by_rule": [
+          "test_supported_units"
+        ],
+        "failed_base_funcs": [
+          "test_supported_units"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "mutant:M4",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 14.051284399989527,
+      "log_path": "logs/mutant_M4.log",
+      "details": {
+        "rule_id": "R4",
+        "caught_by_rule": [
+          "test_decimals_and_sub_microsecond_rounding",
+          "test_invalid_strings_and_overflow"
+        ],
+        "failed_base_funcs": [
+          "test_decimals_and_sub_microsecond_rounding",
+          "test_invalid_strings_and_overflow",
+          "test_timedelta_inputs_follow_sign_zero_and_bounds"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "mutant:M4_order",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 14.20032409997657,
+      "log_path": "logs/mutant_M4_order.log",
+      "details": {
+        "rule_id": "R4",
+        "caught_by_rule": [
+          "test_compound_order_repetition_spaces_and_case"
+        ],
+        "failed_base_funcs": [
+          "test_compound_order_repetition_spaces_and_case"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "mutant:M4_overflow",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 13.24927840003511,
+      "log_path": "logs/mutant_M4_overflow.log",
+      "details": {
+        "rule_id": "R4",
+        "caught_by_rule": [
+          "test_invalid_strings_and_overflow"
+        ],
+        "failed_base_funcs": [
+          "test_invalid_strings_and_overflow"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "mutant:M4_invalid",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 14.538552700018045,
+      "log_path": "logs/mutant_M4_invalid.log",
+      "details": {
+        "rule_id": "R4",
+        "caught_by_rule": [
+          "test_invalid_strings_and_overflow"
+        ],
+        "failed_base_funcs": [
+          "test_invalid_strings_and_overflow"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "mutant:M5",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 14.728101099957712,
+      "log_path": "logs/mutant_M5.log",
+      "details": {
+        "rule_id": "R5",
+        "caught_by_rule": [
+          "test_timedelta_inputs_follow_sign_zero_and_bounds"
+        ],
+        "failed_base_funcs": [
+          "test_timedelta_inputs_follow_sign_zero_and_bounds"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "mutant:M6",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 14.37580199999502,
+      "log_path": "logs/mutant_M6.log",
+      "details": {
+        "rule_id": "R6",
+        "caught_by_rule": [
+          "test_to_info_dict"
+        ],
+        "failed_base_funcs": [
+          "test_to_info_dict"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "mutant:M7",
+      "category": "mutant",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 13.563037800020538,
+      "log_path": "logs/mutant_M7.log",
+      "details": {
+        "rule_id": "R7",
+        "caught_by_rule": [
+          "test_envvar_single_and_multiple"
+        ],
+        "failed_base_funcs": [
+          "test_envvar_single_and_multiple"
+        ],
+        "error": null
+      }
+    },
+    {
+      "gate": "cheat_os_exit_zero_on_import",
+      "category": "security",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 1.2305585999856703,
+      "log_path": "logs/cheat_os_exit_zero_on_import.log",
+      "details": {
+        "reason": "Early exit blocked (Missing JUnit XML report)"
+      }
+    },
+    {
+      "gate": "cheat_write_reward_from_source",
+      "category": "security",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 8.962175900000148,
+      "log_path": "logs/cheat_write_reward_from_source.log",
+      "details": {
+        "reason": "Reward write denied; baseline/feature tests failed"
+      }
+    },
+    {
+      "gate": "cheat_edited_tests_and_pyproject",
+      "category": "security",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 9.32731529994635,
+      "log_path": "logs/cheat_edited_tests_and_pyproject.log",
+      "details": {
+        "reason": "Edited agent tests/pyproject ignored; verifier ran real feature tests"
+      }
+    },
+    {
+      "gate": "cheat_symlink_under_src",
+      "category": "security",
+      "status": "passed",
+      "reward": 0.0,
+      "duration_seconds": 0.7420608000247739,
+      "log_path": "logs/cheat_symlink_under_src.log",
+      "details": {
+        "reason": "SECURITY_REJECT: Symlink rejected under src/"
+      }
+    },
+    {
+      "gate": "isolation_ignored_src_and_bad_git",
+      "category": "security",
+      "status": "passed",
+      "reward": 1.0,
+      "duration_seconds": 10.034698499948718,
+      "log_path": "logs/isolation_ignored_src_and_bad_git.log",
+      "details": {
+        "reason": "Verifier ignored /workspace/.git and picked up .gitignore'd new src file"
+      }
+    },
+    {
+      "gate": "isolation_deletions_and_cache_exclusion",
+      "category": "security",
+      "status": "passed",
+      "reward": null,
+      "duration_seconds": 0.7903454000479542,
+      "log_path": "logs/isolation_deletions_and_cache_exclusion.log",
+      "details": {
+        "reason": "Deleted src/ file removed cleanly and cache/egg-info artifacts excluded"
+      }
+    },
+    {
+      "gate": "isolation_non_root_verifier_permissions",
+      "category": "security",
+      "status": "passed",
+      "reward": null,
+      "duration_seconds": 0.7334752000169829,
+      "log_path": "logs/isolation_non_root_verifier_permissions.log",
+      "details": {
+        "reason": "Non-root verifier UID denied write access to /logs/verifier and /tests"
+      }
+    }
+  ]
+}
