@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -57,6 +58,14 @@ class Settings(BaseSettings):
         default=100000,
         validation_alias="CODEFORGE_EVAL_CPU_QUOTA",
         gt=0,
+    )
+    codeforge_agent_network_mode: Literal["no-network", "public", "allowlist"] | None = Field(
+        default=None,
+        validation_alias="CODEFORGE_AGENT_NETWORK_MODE",
+    )
+    codeforge_agent_allowed_hosts: str = Field(
+        default="",
+        validation_alias="CODEFORGE_AGENT_ALLOWED_HOSTS",
     )
 
 

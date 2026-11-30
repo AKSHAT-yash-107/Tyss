@@ -101,6 +101,7 @@ def test_compound_order_repetition_spaces_and_case(raw, expected):
         ("0.0005ms", timedelta(0)),
         ("0.0015ms", timedelta(microseconds=2)),
         ("999999999d 23h 59m 59s 999.999ms", timedelta.max),
+        ("999999999d 23h 59m 59s 999.9994ms", timedelta.max),
     ],
 )
 def test_decimals_and_sub_microsecond_rounding(raw, expected):
@@ -155,6 +156,7 @@ def test_bare_number_rejected_when_default_unit_none():
         "\u0661s",
         "1000000000d",
         "999999999d 24h",
+        "999999999d 23h 59m 59s 999.9995ms",
         "999999999d 23h 59m 59s 999.9996ms",
         "1" + "0" * 50 + "s",
     ],

@@ -11,6 +11,8 @@ _SENSITIVE_ENV_KEY_RE = re.compile(
     r"(?:KEY|TOKEN|SECRET|PASS|AUTH|CREDENTIAL|COOKIE|SESSION|CERT|PRIVATE)",
     re.IGNORECASE,
 )
+_TRIVIAL_ENV_VALUES = frozenset({"true", "false", "none", "null", "yes", "no", "on", "off"})
+_NUMERIC_ENV_VALUE_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 _SECRET_VALUE_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z_-]{16,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9_]{16,}"),
@@ -35,10 +37,13 @@ def _collect_secret_values(environ: dict[str, str] | None = None) -> list[str]:
     env = os.environ if environ is None else environ
     secrets: set[str] = set()
     for key, val in env.items():
-        if not val or len(val.strip()) < 4:
+        stripped = val.strip() if val else ""
+        if len(stripped) < 4:
+            continue
+        if stripped.lower() in _TRIVIAL_ENV_VALUES or _NUMERIC_ENV_VALUE_RE.fullmatch(stripped):
             continue
         if _SENSITIVE_ENV_KEY_RE.search(key):
-            secrets.add(val.strip())
+            secrets.add(stripped)
     return sorted(secrets, key=len, reverse=True)
 
 

@@ -233,6 +233,21 @@ class TaskContainerConfig(BaseModel):
     cpus: int = Field(default=2, ge=1)
     memory_mb: int = Field(default=2048, ge=256)
     storage_mb: int = Field(default=4096, ge=512)
+    verifier_network_mode: Literal["no-network", "public", "allowlist"] = "no-network"
+    agent_network_mode: Literal["no-network", "public", "allowlist"] = "no-network"
+    agent_allowed_hosts: list[NonEmptyStr] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_network_policies(self) -> TaskContainerConfig:
+        if self.agent_network_mode != "allowlist" and self.agent_allowed_hosts:
+            raise ValueError(
+                "agent_allowed_hosts is only valid when agent_network_mode == 'allowlist'."
+            )
+        if self.agent_network_mode == "allowlist" and not self.agent_allowed_hosts:
+            raise ValueError(
+                "agent_allowed_hosts must not be empty when agent_network_mode == 'allowlist'."
+            )
+        return self
 
 
 class TaskSpec(BaseModel):

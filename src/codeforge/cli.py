@@ -1,7 +1,7 @@
 """CLI entrypoint for CodeForge."""
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from rich.console import Console
@@ -39,9 +39,25 @@ def build_task_cmd(
         Path,
         typer.Option("--root", help="Project root directory."),
     ] = Path("."),
+    agent_network_mode: Annotated[
+        Literal["no-network", "public", "allowlist"] | None,
+        typer.Option("--agent-network-mode", help="Override agent network_mode in task.toml."),
+    ] = None,
+    agent_allow_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--agent-allow-host",
+            help="Allowed host for agent_network_mode=allowlist (repeatable).",
+        ),
+    ] = None,
 ) -> None:
     """Build a Harbor task bundle under tasks/<task> from specs/<task>."""
-    result = build_task(root / "specs" / task, root / "tasks" / task)
+    result = build_task(
+        root / "specs" / task,
+        root / "tasks" / task,
+        agent_network_mode=agent_network_mode,
+        agent_allowed_hosts=agent_allow_host,
+    )
     sha_prefix = (result.validation.reference_patch_sha256 or "")[:12]
     console.print(
         f"Built {result.spec.task_name} -> {result.output_dir} "

@@ -239,6 +239,17 @@ def test_validate_pipeline_handles_broken_solution_mutant_survival_and_infra_err
         "codeforge.sandbox.validator.run_spec_cheat_and_isolation_checks",
         lambda *a, **k: [],
     )
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.check_harbor_network_enforcement",
+        lambda *a, **k: {
+            "gate": "isolation_agent_network",
+            "status": "passed",
+            "reward": None,
+            "duration_seconds": 0.0,
+            "logs": "mocked",
+            "reason": "mocked",
+        },
+    )
 
     res = CliRunner().invoke(
         cli_app,
@@ -276,3 +287,99 @@ def test_forbidden_leak_signatures_capture_renamed_solutions_and_tests(
     assert "feature_test" in sigs["forbidden_hashes"].values()
     assert any("class Duration" in s for s in sigs["added_symbols"])
     assert any(d.startswith("def test_") for d in sigs["feature_test_defs"])
+
+
+def test_redaction_skips_trivial_env_values_and_preserves_json_booleans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEMO_AUTH", "true")
+    monkeypatch.setenv("DEMO_FLAG", "false")
+    monkeypatch.setenv("DEMO_NONE", "none")
+    monkeypatch.setenv("DEMO_NUM", "12345")
+    monkeypatch.setenv("DEMO_REAL_TOKEN", "super_secret_token_9876")
+
+    text = redact_text(
+        "enabled=true disabled=false empty=none count=12345 tok=super_secret_token_9876"
+    )
+    assert "enabled=true" in text
+    assert "disabled=false" in text
+    assert "empty=none" in text
+    assert "count=12345" in text
+    assert "super_secret_token_9876" not in text
+    assert "<REDACTED>" in text
+
+    from codeforge.sandbox.models import GateResult, ValidationReport
+    from codeforge.sandbox.redaction import redact_value
+
+    report = ValidationReport(
+        task_name="codeforge/demo",
+        spec_dir=str(tmp_path / "specs" / "demo"),
+        output_dir=str(tmp_path / "tasks" / "demo"),
+        git_dirty=True,
+        timestamp_utc="20261130T000000Z",
+        tool_versions={"python": "3.13.7"},
+        total_duration_seconds=1.25,
+        overall_status="passed",
+        failed_gates=[],
+        gates=[
+            GateResult(
+                gate="spec_validation",
+                category="spec",
+                status="passed",
+                duration_seconds=0.1,
+                details={"ok": True, "secret": "super_secret_token_9876"},
+            )
+        ],
+    )
+    payload = redact_value(report.model_dump(mode="json"), project_root=tmp_path)
+    parsed = json.loads(json.dumps(payload, indent=2))
+    assert parsed["git_dirty"] is True
+    assert parsed["gates"][0]["details"]["ok"] is True
+    assert parsed["gates"][0]["details"]["secret"] == "<REDACTED>"
+
+
+def test_container_network_config_defaults_and_runtime_override(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    from codeforge.factory import build_task
+    from codeforge.schemas import TaskContainerConfig
+
+    default_cfg = TaskContainerConfig(
+        base_image="python:3.13-slim",
+        pytest_version="9.2.0",
+        flit_core_version="3.12.0",
+    )
+    assert default_cfg.verifier_network_mode == "no-network"
+    assert default_cfg.agent_network_mode == "no-network"
+    assert default_cfg.agent_allowed_hosts == []
+
+    with pytest.raises(ValidationError):
+        TaskContainerConfig(
+            base_image="python:3.13-slim",
+            pytest_version="9.2.0",
+            flit_core_version="3.12.0",
+            agent_network_mode="allowlist",
+            agent_allowed_hosts=[],
+        )
+
+    with pytest.raises(ValidationError):
+        TaskContainerConfig(
+            base_image="python:3.13-slim",
+            pytest_version="9.2.0",
+            flit_core_version="3.12.0",
+            agent_network_mode="no-network",
+            agent_allowed_hosts=["api.example.com"],
+        )
+
+    _write_dummy_spec(tmp_path)
+    out = tmp_path / "tasks" / "widget"
+    build_task(
+        tmp_path / "specs" / "widget",
+        out,
+        agent_network_mode="allowlist",
+        agent_allowed_hosts=["api.example.com"],
+    )
+    toml_text = (out / "task.toml").read_text(encoding="utf-8")
+    assert 'network_mode = "allowlist"' in toml_text
+    assert 'allowed_hosts = ["api.example.com"]' in toml_text
+    assert 'network_mode = "no-network"' in toml_text

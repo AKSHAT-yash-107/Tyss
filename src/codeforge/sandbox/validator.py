@@ -20,6 +20,7 @@ from codeforge.factory import analyze_feature_tests, build_task, validate_task_s
 from codeforge.sandbox.docker_harness import (
     _parse_junit_details,
     check_agent_container_isolation,
+    check_harbor_network_enforcement,
     evaluate_patch_in_verifier,
     find_harbor_executable,
     find_uv_executable,
@@ -612,6 +613,19 @@ def _execute_all_gates(
             item["logs"],
         )
 
+    net_item = check_harbor_network_enforcement(task_dir, timeout_sec=timeout_sec)
+    record(
+        GateResult(
+            gate=net_item["gate"],
+            category="security",
+            status=net_item["status"],
+            reward=net_item["reward"],
+            duration_seconds=net_item["duration_seconds"],
+            details={"reason": net_item["reason"]},
+        ),
+        net_item["logs"],
+    )
+
     return spec
 
 
@@ -702,6 +716,6 @@ def validate_task(
         gates=gates,
     )
     report_path = run_dir / "validation_report.json"
-    report_text = redact_text(report.model_dump_json(indent=2), project_root=root_path)
-    report_path.write_text(report_text + "\n", encoding="utf-8")
+    redacted_payload = redact_value(report.model_dump(mode="json"), project_root=root_path)
+    report_path.write_text(json.dumps(redacted_payload, indent=2) + "\n", encoding="utf-8")
     return report, report_path

@@ -5,12 +5,14 @@ from __future__ import annotations
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
+from codeforge.config import get_settings
 from codeforge.factory.spec_validator import (
     render_instruction_md,
     validate_task_spec,
 )
-from codeforge.schemas import TaskSpec, ValidationResult
+from codeforge.schemas import TaskContainerConfig, TaskSpec, ValidationResult
 
 
 @dataclass(frozen=True)
@@ -33,9 +35,18 @@ def _write_lf_utf8(path: Path, content: str) -> Path:
     return path
 
 
+def _format_toml_str_list(values: list[str]) -> str:
+    return "[" + ", ".join(f'"{v}"' for v in values) + "]"
+
+
 def _render_task_toml(spec: TaskSpec, patch_sha256: str) -> str:
     container = spec.container
     keywords = ", ".join(f'"{k}"' for k in spec.keywords)
+    agent_allowlist_line = (
+        f"allowed_hosts = {_format_toml_str_list(container.agent_allowed_hosts)}\n"
+        if container.agent_network_mode == "allowlist"
+        else ""
+    )
 
     return (
         'version = "1.0"\n'
@@ -57,6 +68,8 @@ def _render_task_toml(spec: TaskSpec, patch_sha256: str) -> str:
         "[agent]\n"
         f"timeout_sec = {container.timeout_sec:.1f}\n"
         f'user = "{container.agent_user}"\n'
+        f'network_mode = "{container.agent_network_mode}"\n'
+        f"{agent_allowlist_line}"
         "\n"
         "[environment]\n"
         f"build_timeout_sec = {container.timeout_sec:.1f}\n"
@@ -64,6 +77,8 @@ def _render_task_toml(spec: TaskSpec, patch_sha256: str) -> str:
         f"memory_mb = {container.memory_mb}\n"
         f"storage_mb = {container.storage_mb}\n"
         f'workdir = "{container.workdir}"\n'
+        f'network_mode = "{container.agent_network_mode}"\n'
+        f"{agent_allowlist_line}"
         "\n"
         "[verifier]\n"
         f"timeout_sec = {container.timeout_sec:.1f}\n"
@@ -74,6 +89,7 @@ def _render_task_toml(spec: TaskSpec, patch_sha256: str) -> str:
         f"cpus = {container.cpus}\n"
         f"memory_mb = {container.memory_mb}\n"
         f"storage_mb = {container.storage_mb}\n"
+        f'network_mode = "{container.verifier_network_mode}"\n'
     )
 
 
@@ -628,11 +644,34 @@ fi
 """
 
 
-def build_task(spec_dir: Path, output_dir: Path) -> TaskBuildResult:
+def build_task(
+    spec_dir: Path,
+    output_dir: Path,
+    *,
+    agent_network_mode: Literal["no-network", "public", "allowlist"] | None = None,
+    agent_allowed_hosts: list[str] | None = None,
+) -> TaskBuildResult:
     """Validate specs/<task>/ and deterministically build a Harbor 0.25.0 task bundle."""
     spec, validation = validate_task_spec(spec_dir)
     if not validation.valid or validation.reference_patch_sha256 is None:
         raise ValueError(f"Spec validation failed for {spec_dir}: {validation.errors}")
+
+    settings = get_settings()
+    resolved_mode = agent_network_mode or settings.codeforge_agent_network_mode
+    resolved_hosts = agent_allowed_hosts
+    if resolved_hosts is None and settings.codeforge_agent_allowed_hosts.strip():
+        resolved_hosts = [
+            h.strip() for h in settings.codeforge_agent_allowed_hosts.split(",") if h.strip()
+        ]
+    if resolved_mode is not None or resolved_hosts is not None:
+        container_data = spec.container.model_dump()
+        if resolved_mode is not None:
+            container_data["agent_network_mode"] = resolved_mode
+        if resolved_hosts is not None:
+            container_data["agent_allowed_hosts"] = resolved_hosts
+        spec = spec.model_copy(
+            update={"container": TaskContainerConfig.model_validate(container_data)}
+        )
 
     ref_patch_text = (spec_dir / spec.reference_patch_path).read_text(encoding="utf-8")
     feature_test_src = spec_dir / spec.feature_test_path

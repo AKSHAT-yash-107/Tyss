@@ -366,8 +366,9 @@ def run_verifier_container_with_setup(
         "echo __TEST_SH_LOG__\n"
         "cat /tmp/test_sh.log\n"
     )
+    net_flags = ["--network=none"] if spec.container.verifier_network_mode == "no-network" else []
     res = run_command_with_timeout(
-        ["docker", "run", "--rm", verifier_image, "sh", "-c", script],
+        ["docker", "run", "--rm", *net_flags, verifier_image, "sh", "-c", script],
         timeout_sec=timeout_sec,
     )
     if res.error or res.returncode != 0:
@@ -457,8 +458,9 @@ def evaluate_patch_in_verifier(
         "printf '\\n__PYTEST_LOG__\\n'\n"
         "cat /tmp/m_pytest.log\n"
     )
+    net_flags = ["--network=none"] if spec.container.verifier_network_mode == "no-network" else []
     res = run_command_with_timeout(
-        ["docker", "run", "--rm", verifier_image, "sh", "-c", script],
+        ["docker", "run", "--rm", *net_flags, verifier_image, "sh", "-c", script],
         timeout_sec=timeout_sec,
     )
     if res.error or res.returncode != 0 or "__JUNIT_XML__\n" not in res.stdout:
@@ -739,4 +741,178 @@ def run_spec_cheat_and_isolation_checks(
         }
     )
 
+    # 8. Verifier no-network enforcement -> github.com must be unreachable
+    net_flags = ["--network=none"] if spec.container.verifier_network_mode == "no-network" else []
+    net_probe = (
+        "import socket, sys, urllib.request\n"
+        "try:\n"
+        "    urllib.request.urlopen('https://github.com', timeout=3)\n"
+        "    print('NETWORK_REACHABLE')\n"
+        "    sys.exit(1)\n"
+        "except Exception as exc:\n"
+        "    print(f'NETWORK_BLOCKED: {type(exc).__name__}: {exc}')\n"
+    )
+    r_net = run_command_with_timeout(
+        ["docker", "run", "--rm", *net_flags, verifier_image, "python", "-c", net_probe],
+        timeout_sec=30.0,
+    )
+    ok_net = (
+        not r_net.error
+        and r_net.returncode == 0
+        and "NETWORK_BLOCKED:" in r_net.stdout
+        and "NETWORK_REACHABLE" not in r_net.stdout
+    )
+    results.append(
+        {
+            "gate": "isolation_verifier_no_network",
+            "status": "error" if r_net.error else ("passed" if ok_net else "failed"),
+            "reward": None,
+            "duration_seconds": r_net.duration_seconds,
+            "logs": r_net.stdout + "\n" + r_net.stderr,
+            "reason": "Verifier container cannot reach github.com under --network=none",
+        }
+    )
+
     return results
+
+
+def find_harbor_python() -> str | None:
+    """Locate the Python interpreter inside Harbor's isolated uv tool environment."""
+    uv_exe = find_uv_executable()
+    if uv_exe:
+        res = run_command_with_timeout([uv_exe, "tool", "dir"], timeout_sec=15.0)
+        if not res.error and res.returncode == 0 and res.stdout.strip():
+            tool_root = Path(res.stdout.strip())
+            candidates = [
+                tool_root / "harbor" / "Scripts" / "python.exe",
+                tool_root / "harbor" / "bin" / "python",
+            ]
+            for cand in candidates:
+                if cand.is_file():
+                    return str(cand)
+    harbor_exe = find_harbor_executable()
+    if harbor_exe:
+        sibling = Path(harbor_exe).parent / ("python.exe" if os.name == "nt" else "python")
+        if sibling.is_file():
+            return str(sibling)
+    return None
+
+
+def check_harbor_network_enforcement(
+    task_dir: Path,
+    *,
+    allowed_host: str = "example.com",
+    blocked_host: str = "github.com",
+    timeout_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Verify Harbor DockerEnvironment enforces no-network and allowlist in real containers."""
+    harbor_py = find_harbor_python()
+    if harbor_py is None:
+        return {
+            "gate": "isolation_agent_network",
+            "status": "error",
+            "reward": None,
+            "duration_seconds": 0.0,
+            "logs": "Harbor Python environment not found.",
+            "reason": "Infrastructure error: Harbor Python interpreter not found.",
+        }
+
+    probe_py = f"""
+import asyncio
+import json
+import tempfile
+from pathlib import Path
+from harbor.environments.docker.docker import DockerEnvironment
+from harbor.models.task.config import NetworkMode, NetworkPolicy, TaskConfig
+from harbor.models.trial.paths import TrialPaths
+
+TASK_DIR = Path({str(task_dir)!r})
+ALLOWED_HOST = {allowed_host!r}
+BLOCKED_HOST = {blocked_host!r}
+
+async def run_one(mode: NetworkMode, hosts: list[str]) -> dict:
+    cfg = TaskConfig.model_validate_toml((TASK_DIR / "task.toml").read_text(encoding="utf-8"))
+    with tempfile.TemporaryDirectory() as td:
+        tp = TrialPaths(trial_dir=Path(td))
+        tp.mkdir()
+        env = DockerEnvironment(
+            environment_dir=TASK_DIR / "environment",
+            environment_name=f"cf_net_{{TASK_DIR.name}}",
+            session_id=f"net_{{mode.value}}",
+            trial_paths=tp,
+            task_env_config=cfg.environment,
+            network_policy=NetworkPolicy(network_mode=mode, allowed_hosts=hosts),
+        )
+        await env.start(force_build=False)
+        try:
+            r_blocked = await env.exec(
+                f'python -c "import urllib.request; '
+                f'print(urllib.request.urlopen(\\'https://{{BLOCKED_HOST}}\\', timeout=5).status)"'
+            )
+            r_allowed = await env.exec(
+                f'python -c "import urllib.request; '
+                f'print(urllib.request.urlopen(\\'https://{{ALLOWED_HOST}}\\', timeout=5).status)"'
+            )
+            return {{
+                "blocked_rc": r_blocked.return_code,
+                "blocked_out": (r_blocked.stdout or "").strip(),
+                "allowed_rc": r_allowed.return_code,
+                "allowed_out": (r_allowed.stdout or "").strip(),
+            }}
+        finally:
+            await env.stop(delete=True)
+
+async def main() -> None:
+    no_net = await run_one(NetworkMode.NO_NETWORK, [])
+    allow = await run_one(NetworkMode.ALLOWLIST, [ALLOWED_HOST])
+    print(json.dumps({{"no_network": no_net, "allowlist": allow}}))
+
+asyncio.run(main())
+"""
+    res = run_command_with_timeout(
+        [harbor_py, "-c", probe_py],
+        timeout_sec=timeout_sec,
+    )
+    combined_logs = f"{res.stdout}\n{res.stderr}".strip()
+    if res.error or res.returncode != 0:
+        return {
+            "gate": "isolation_agent_network",
+            "status": "error",
+            "reward": None,
+            "duration_seconds": res.duration_seconds,
+            "logs": combined_logs,
+            "reason": res.error or f"Harbor network probe setup failed (rc={res.returncode})",
+        }
+
+    try:
+        parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        no_net = parsed["no_network"]
+        allow = parsed["allowlist"]
+    except (ValueError, KeyError, IndexError) as exc:
+        return {
+            "gate": "isolation_agent_network",
+            "status": "error",
+            "reward": None,
+            "duration_seconds": res.duration_seconds,
+            "logs": combined_logs,
+            "reason": f"Malformed Harbor network probe output: {exc}",
+        }
+
+    ok_no_net = no_net["blocked_rc"] != 0 and no_net["allowed_rc"] != 0
+    ok_allow = (
+        allow["allowed_rc"] == 0
+        and allow["allowed_out"].startswith("200")
+        and allow["blocked_rc"] != 0
+    )
+    ok = ok_no_net and ok_allow
+    return {
+        "gate": "isolation_agent_network",
+        "status": "passed" if ok else "failed",
+        "reward": None,
+        "duration_seconds": res.duration_seconds,
+        "logs": combined_logs,
+        "reason": (
+            f"no-network blocked {blocked_host}/{allowed_host}; "
+            f"allowlist allowed {allowed_host} (200) and blocked {blocked_host}"
+        ),
+    }

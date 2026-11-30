@@ -9,9 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from codeforge.factory import analyze_feature_tests, load_task_spec
+from codeforge.factory import analyze_feature_tests, build_task, load_task_spec
 from codeforge.sandbox import (
     check_agent_container_isolation,
+    check_harbor_network_enforcement,
     evaluate_patch_in_verifier,
     run_spec_cheat_and_isolation_checks,
     run_verifier_container_with_setup,
@@ -236,3 +237,20 @@ def test_non_root_verifier_user_cannot_write_reward_or_tests(
 ) -> None:
     entry = cheat_and_isolation_results["isolation_non_root_verifier_permissions"]
     assert entry["status"] == "passed", entry["logs"]
+
+
+@pytest.mark.integration
+def test_verifier_container_blocks_github_with_no_network(
+    cheat_and_isolation_results: dict[str, dict],
+) -> None:
+    entry = cheat_and_isolation_results["isolation_verifier_no_network"]
+    assert entry["status"] == "passed", entry["logs"]
+
+
+@pytest.mark.integration
+def test_harbor_agent_network_isolation_and_allowlist(tmp_path: Path) -> None:
+    _require_docker_integration()
+    task_dir = tmp_path / "duration_net"
+    build_task(SPEC_DIR, task_dir)
+    entry = check_harbor_network_enforcement(task_dir)
+    assert entry["status"] == "passed", f"{entry['reason']}\n{entry['logs']}"

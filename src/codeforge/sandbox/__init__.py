@@ -3,6 +3,7 @@
 from codeforge.sandbox.docker_harness import (
     ContainerRunOutcome,
     check_agent_container_isolation,
+    check_harbor_network_enforcement,
     evaluate_patch_in_verifier,
     find_harbor_executable,
     run_command_with_timeout,
@@ -18,6 +19,7 @@ __all__ = [
     "GateResult",
     "ValidationReport",
     "check_agent_container_isolation",
+    "check_harbor_network_enforcement",
     "collect_tool_versions",
     "evaluate_patch_in_verifier",
     "find_harbor_executable",
