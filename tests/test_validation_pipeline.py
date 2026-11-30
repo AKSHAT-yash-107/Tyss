@@ -20,12 +20,13 @@ from codeforge.sandbox.redaction import redact_text, redact_value
 from codeforge.sandbox.validator import _check_trial_set_consistency, validate_task
 
 
-def _write_dummy_spec(root: Path, *, link_all_rules: bool = True) -> Path:
-    spec_dir = root / "specs" / "widget"
+def _write_dummy_spec(root: Path, *, name: str = "widget", link_all_rules: bool = True) -> Path:
+    spec_dir = root / "specs" / name
     (spec_dir / "tests").mkdir(parents=True)
     second_decorator = '@rule("W2")\n' if link_all_rules else ""
+    full_name = "acme/widget" if name == "widget" else f"codeforge/{name}"
     spec_toml = (
-        '[task]\nname = "acme/widget"\nversion = "0.1.0"\n'
+        f'[task]\nname = "{full_name}"\nversion = "0.1.0"\n'
         'description = "Build widget helper"\nkeywords = ["widget"]\n\n'
         '[metadata]\nrepo = "acme/widget"\nrepo_url = "https://github.com/acme/widget.git"\n'
         f'base_version = "1.0.0"\nbase_commit = "{"a" * 40}"\nfeature = "widget"\n'
@@ -383,3 +384,194 @@ def test_container_network_config_defaults_and_runtime_override(tmp_path: Path) 
     assert 'network_mode = "allowlist"' in toml_text
     assert 'allowed_hosts = ["api.example.com"]' in toml_text
     assert 'network_mode = "no-network"' in toml_text
+
+
+def test_validate_all_continues_on_failures_and_errors_and_separates_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codeforge.sandbox.models import GateResult, ValidationReport
+
+    _write_dummy_spec(tmp_path, name="alpha")
+    _write_dummy_spec(tmp_path, name="beta")
+    _write_dummy_spec(tmp_path, name="gamma")
+    _write_dummy_spec(tmp_path, name="draft_one")
+    draft_toml = tmp_path / "specs" / "draft_one" / "spec.toml"
+    draft_toml.write_text(
+        draft_toml.read_text(encoding="utf-8").replace(
+            'name = "codeforge/draft_one"',
+            'name = "codeforge/draft_one"\nstatus = "draft"',
+        ),
+        encoding="utf-8",
+    )
+    bad_dir = tmp_path / "specs" / "broken_toml"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "spec.toml").write_text("[task\nbad toml === ", encoding="utf-8")
+
+    seen: list[str] = []
+
+    def _fake_validate_task(task: str, *, root: Path, output_dir: Path | None, repeat: int):
+        del root, repeat
+        seen.append(task)
+        assert output_dir is not None
+        output_dir.mkdir(parents=True, exist_ok=True)
+        rpath = output_dir / "validation_report.json"
+        rpath.write_text("{}\n", encoding="utf-8")
+        if task == "alpha":
+            rep = ValidationReport(
+                task_name="codeforge/alpha",
+                spec_dir="specs/alpha",
+                output_dir="tasks/alpha",
+                timestamp_utc="20261130T000000Z",
+                tool_versions={},
+                total_duration_seconds=0.1,
+                overall_status="passed",
+                failed_gates=[],
+                errored_gates=[],
+                gates=[
+                    GateResult(
+                        gate="oracle_1", category="harbor", status="passed", duration_seconds=0.1
+                    )
+                ],
+            )
+            return rep, rpath
+        if task == "beta":
+            rep = ValidationReport(
+                task_name="codeforge/beta",
+                spec_dir="specs/beta",
+                output_dir="tasks/beta",
+                timestamp_utc="20261130T000000Z",
+                tool_versions={},
+                total_duration_seconds=0.1,
+                overall_status="failed",
+                failed_gates=["alternative"],
+                errored_gates=[],
+                gates=[
+                    GateResult(
+                        gate="alternative",
+                        category="solution",
+                        status="failed",
+                        reward=0.0,
+                        duration_seconds=0.1,
+                    )
+                ],
+            )
+            return rep, rpath
+        raise RuntimeError("Docker daemon exploded")
+
+    monkeypatch.setattr("codeforge.sandbox.validator.validate_task", _fake_validate_task)
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.collect_tool_versions", lambda: {"python": "3.13"}
+    )
+
+    out_dir = tmp_path / "batch_out"
+    res = CliRunner().invoke(
+        cli_app,
+        [
+            "validate",
+            "--all",
+            "--root",
+            str(tmp_path),
+            "--output-dir",
+            str(out_dir),
+            "--repeat",
+            "1",
+        ],
+    )
+    # Exit 2 (errored_tasks) takes priority over exit 1 (failed_tasks)
+    assert res.exit_code == 2
+    assert seen == ["alpha", "beta", "gamma"]
+    assert "beta" in res.output
+    assert "gamma" in res.output
+    assert "broken_toml" in res.output
+
+    summary = json.loads((out_dir / "validation_summary.json").read_text(encoding="utf-8"))
+    assert summary["overall_status"] == "error"
+    assert summary["passed_tasks"] == ["alpha"]
+    assert summary["failed_tasks"] == ["beta"]
+    assert summary["errored_tasks"] == ["broken_toml", "gamma"]
+    assert summary["skipped_drafts"] == ["draft_one"]
+
+    beta_item = next(t for t in summary["tasks"] if t["task"] == "beta")
+    assert beta_item["failed_gates"] == ["alternative"]
+    assert beta_item["errored_gates"] == []
+
+    broken_item = next(t for t in summary["tasks"] if t["task"] == "broken_toml")
+    assert broken_item["status"] == "error"
+    assert broken_item["errored_gates"] == ["spec_load"]
+    assert broken_item["failed_gates"] == []
+
+    gamma_item = next(t for t in summary["tasks"] if t["task"] == "gamma")
+    assert gamma_item["status"] == "error"
+    assert gamma_item["errored_gates"] == ["runner_exception"]
+
+
+def test_validate_all_failed_only_exits_1_and_zero_accepted_exits_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codeforge.sandbox.models import GateResult, ValidationReport
+
+    _write_dummy_spec(tmp_path, name="only_fail")
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.collect_tool_versions", lambda: {"python": "3.13"}
+    )
+
+    def _fail_task(task: str, *, root: Path, output_dir: Path | None, repeat: int):
+        del task, root, output_dir, repeat
+        return (
+            ValidationReport(
+                task_name="codeforge/only_fail",
+                spec_dir="specs/only_fail",
+                output_dir="tasks/only_fail",
+                timestamp_utc="20261130T000000Z",
+                tool_versions={},
+                total_duration_seconds=0.1,
+                overall_status="failed",
+                failed_gates=["mutant:MW1"],
+                errored_gates=[],
+                gates=[
+                    GateResult(
+                        gate="mutant:MW1",
+                        category="mutant",
+                        status="failed",
+                        reward=1.0,
+                        duration_seconds=0.1,
+                    )
+                ],
+            ),
+            tmp_path / "r.json",
+        )
+
+    monkeypatch.setattr("codeforge.sandbox.validator.validate_task", _fail_task)
+    res_fail = CliRunner().invoke(
+        cli_app,
+        ["validate", "--all", "--root", str(tmp_path), "--output-dir", str(tmp_path / "f_out")],
+    )
+    assert res_fail.exit_code == 1
+
+    # Zero accepted specs (empty specs dir) -> must exit non-zero (2)
+    empty_root = tmp_path / "empty_root"
+    (empty_root / "specs").mkdir(parents=True)
+    res_empty = CliRunner().invoke(
+        cli_app,
+        [
+            "validate",
+            "--all",
+            "--root",
+            str(empty_root),
+            "--output-dir",
+            str(tmp_path / "empty_out"),
+        ],
+    )
+    assert res_empty.exit_code == 2
+    empty_summary = json.loads((tmp_path / "empty_out" / "validation_summary.json").read_text())
+    assert empty_summary["overall_status"] == "error"
+    assert empty_summary["error"]
+
+
+def test_validate_cli_rejects_missing_or_conflicting_all_and_task(tmp_path: Path) -> None:
+    res_neither = CliRunner().invoke(cli_app, ["validate", "--root", str(tmp_path)])
+    assert res_neither.exit_code == 2
+    res_both = CliRunner().invoke(
+        cli_app, ["validate", "duration", "--all", "--root", str(tmp_path)]
+    )
+    assert res_both.exit_code == 2

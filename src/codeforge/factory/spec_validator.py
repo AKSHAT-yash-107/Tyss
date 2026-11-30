@@ -51,6 +51,7 @@ def load_task_spec(spec_dir: Path) -> TaskSpec:
         "task_name": task_tbl["name"],
         "version": task_tbl["version"],
         "description": task_tbl["description"],
+        "status": task_tbl.get("status", "accepted"),
         "keywords": list(task_tbl.get("keywords", [])),
         "repo": meta_tbl["repo"],
         "repo_url": meta_tbl["repo_url"],

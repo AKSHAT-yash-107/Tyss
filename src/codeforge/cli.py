@@ -9,7 +9,7 @@ from rich.console import Console
 from codeforge import __version__
 from codeforge.config import get_settings
 from codeforge.factory import build_task
-from codeforge.sandbox import redact_text, validate_task
+from codeforge.sandbox import redact_text, validate_all_tasks, validate_task
 
 app = typer.Typer(name="codeforge", help="CodeForge AI Coding Task Factory CLI")
 console = Console()
@@ -69,7 +69,14 @@ def build_task_cmd(
 
 @app.command("validate")
 def validate_cmd(
-    task: str = typer.Argument(..., help="Task name under specs/<task>."),
+    task: Annotated[
+        str | None,
+        typer.Argument(help="Task name under specs/<task>."),
+    ] = None,
+    all_specs: Annotated[
+        bool,
+        typer.Option("--all", help="Validate all accepted specs under specs/."),
+    ] = False,
     root: Annotated[
         Path,
         typer.Option("--root", help="Project root directory."),
@@ -84,6 +91,47 @@ def validate_cmd(
     ] = 3,
 ) -> None:
     """Run all build, Harbor, alternative, mutant, and cheat validation gates."""
+    if (task is None and not all_specs) or (task is not None and all_specs):
+        console.print("[red]Validation argument error:[/red] Pass either <task> or --all.")
+        raise typer.Exit(code=2)
+
+    if all_specs:
+        try:
+            summary, summary_path = validate_all_tasks(
+                root=root,
+                output_dir=output_dir,
+                repeat=repeat,
+            )
+        except ValueError as exc:
+            console.print(f"[red]Validation argument error:[/red] {exc}")
+            raise typer.Exit(code=2) from exc
+
+        display_path = redact_text(str(summary_path), project_root=root)
+        console.print(f"Batch validation status: {summary.overall_status} -> {display_path}")
+        for item in summary.tasks:
+            console.print(
+                f"  [{item.status.upper()}] {item.task} ({item.task_name}, "
+                f"time={item.duration_seconds:.2f}s)"
+            )
+            if item.failed_gates:
+                console.print(f"    Failed gates: {', '.join(item.failed_gates)}")
+            if item.errored_gates:
+                console.print(f"    Errored gates: {', '.join(item.errored_gates)}")
+            if item.error:
+                console.print(f"    Error: {item.error}")
+        if summary.error:
+            console.print(f"[red]Summary error:[/red] {summary.error}")
+
+        if summary.overall_status != "passed":
+            if summary.failed_tasks:
+                console.print(f"[red]Failed tasks:[/red] {', '.join(summary.failed_tasks)}")
+            if summary.errored_tasks:
+                console.print(f"[red]Errored tasks:[/red] {', '.join(summary.errored_tasks)}")
+            exit_code = 2 if summary.overall_status == "error" else 1
+            raise typer.Exit(code=exit_code)
+        return
+
+    assert task is not None
     try:
         report, report_path = validate_task(
             task,
@@ -104,8 +152,11 @@ def validate_cmd(
         )
 
     if report.overall_status != "passed":
-        failed_list = ", ".join(report.failed_gates)
-        console.print(f"[red]Failed/errored gates:[/red] {failed_list}")
+        gate_failures = [g.gate for g in report.gates if g.status == "failed"]
+        if gate_failures:
+            console.print(f"[red]Failed gates:[/red] {', '.join(gate_failures)}")
+        if report.errored_gates:
+            console.print(f"[red]Errored gates:[/red] {', '.join(report.errored_gates)}")
         exit_code = 2 if report.overall_status == "error" else 1
         raise typer.Exit(code=exit_code)
 

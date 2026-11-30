@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from codeforge import __version__
-from codeforge.factory import analyze_feature_tests, build_task, validate_task_spec
+from codeforge.factory import (
+    analyze_feature_tests,
+    build_task,
+    load_task_spec,
+    validate_task_spec,
+)
 from codeforge.sandbox.docker_harness import (
     _parse_junit_details,
     check_agent_container_isolation,
@@ -28,7 +33,12 @@ from codeforge.sandbox.docker_harness import (
     run_spec_cheat_and_isolation_checks,
     run_verifier_container_with_setup,
 )
-from codeforge.sandbox.models import GateResult, ValidationReport
+from codeforge.sandbox.models import (
+    BatchTaskOutcome,
+    BatchValidationSummary,
+    GateResult,
+    ValidationReport,
+)
 from codeforge.sandbox.redaction import redact_text, redact_value
 from codeforge.schemas import TaskSpec
 
@@ -698,7 +708,8 @@ def validate_task(
         )
 
     failed_gates = [g.gate for g in gates if g.status != "passed"]
-    has_error = any(g.status == "error" for g in gates)
+    errored_gates = [g.gate for g in gates if g.status == "error"]
+    has_error = bool(errored_gates)
     has_fail = any(g.status == "failed" for g in gates)
     overall = "error" if has_error else ("failed" if has_fail else "passed")
 
@@ -713,9 +724,146 @@ def validate_task(
         total_duration_seconds=time.monotonic() - total_start,
         overall_status=overall,
         failed_gates=failed_gates,
+        errored_gates=errored_gates,
         gates=gates,
     )
     report_path = run_dir / "validation_report.json"
     redacted_payload = redact_value(report.model_dump(mode="json"), project_root=root_path)
     report_path.write_text(json.dumps(redacted_payload, indent=2) + "\n", encoding="utf-8")
     return report, report_path
+
+
+def validate_all_tasks(
+    *,
+    root: Path = Path("."),
+    output_dir: Path | None = None,
+    repeat: int = 3,
+) -> tuple[BatchValidationSummary, Path]:
+    """Validate every accepted spec under `specs/`, continuing past failures and errors."""
+    if repeat < 1:
+        raise ValueError("--repeat must be >= 1.")
+
+    total_start = time.monotonic()
+    root_path = root.resolve()
+    specs_root = root_path / "specs"
+    timestamp_utc = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = (
+        output_dir.resolve()
+        if output_dir is not None
+        else (root_path / "data" / "validations" / "batch" / timestamp_utc)
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    tool_versions = collect_tool_versions()
+    outcomes: list[BatchTaskOutcome] = []
+    passed_tasks: list[str] = []
+    failed_tasks: list[str] = []
+    errored_tasks: list[str] = []
+    skipped_drafts: list[str] = []
+    accepted_count = 0
+
+    spec_dirs = (
+        sorted(p for p in specs_root.iterdir() if p.is_dir() and not p.name.startswith((".", "_")))
+        if specs_root.is_dir()
+        else []
+    )
+
+    for entry in spec_dirs:
+        task_id = entry.name
+        task_started = time.monotonic()
+        try:
+            spec = load_task_spec(entry)
+        except Exception as exc:
+            err_msg = redact_text(f"Unreadable spec.toml: {exc}", project_root=root_path)
+            outcomes.append(
+                BatchTaskOutcome(
+                    task=task_id,
+                    task_name=task_id,
+                    status="error",
+                    errored_gates=["spec_load"],
+                    error=err_msg,
+                    duration_seconds=time.monotonic() - task_started,
+                )
+            )
+            errored_tasks.append(task_id)
+            continue
+
+        if spec.status == "draft":
+            skipped_drafts.append(task_id)
+            continue
+
+        accepted_count += 1
+        try:
+            report, report_path = validate_task(
+                task_id,
+                root=root_path,
+                output_dir=run_dir / "tasks" / task_id,
+                repeat=repeat,
+            )
+        except Exception as exc:
+            err_msg = redact_text(
+                f"Unhandled exception during validation: {exc!r}",
+                project_root=root_path,
+            )
+            outcomes.append(
+                BatchTaskOutcome(
+                    task=task_id,
+                    task_name=spec.task_name,
+                    status="error",
+                    errored_gates=["runner_exception"],
+                    error=err_msg,
+                    duration_seconds=time.monotonic() - task_started,
+                )
+            )
+            errored_tasks.append(task_id)
+            continue
+
+        task_failed = [g.gate for g in report.gates if g.status == "failed"]
+        task_errored = [g.gate for g in report.gates if g.status == "error"]
+        outcomes.append(
+            BatchTaskOutcome(
+                task=task_id,
+                task_name=report.task_name,
+                status=report.overall_status,
+                failed_gates=task_failed,
+                errored_gates=task_errored,
+                report_path=redact_text(str(report_path), project_root=root_path),
+                duration_seconds=report.total_duration_seconds,
+            )
+        )
+        if report.overall_status == "error":
+            errored_tasks.append(task_id)
+        elif report.overall_status == "failed":
+            failed_tasks.append(task_id)
+        else:
+            passed_tasks.append(task_id)
+
+    summary_error: str | None = None
+    if accepted_count == 0 and not errored_tasks:
+        overall: str = "error"
+        summary_error = "No accepted task specs found under specs/."
+    elif errored_tasks:
+        overall = "error"
+    elif failed_tasks:
+        overall = "failed"
+    else:
+        overall = "passed"
+
+    summary = BatchValidationSummary(
+        specs_dir=redact_text(str(specs_root), project_root=root_path),
+        output_dir=redact_text(str(run_dir), project_root=root_path),
+        timestamp_utc=timestamp_utc,
+        tool_versions=redact_value(tool_versions, project_root=root_path),
+        total_duration_seconds=time.monotonic() - total_start,
+        overall_status=overall,  # type: ignore[arg-type]
+        passed_tasks=passed_tasks,
+        failed_tasks=failed_tasks,
+        errored_tasks=errored_tasks,
+        skipped_drafts=skipped_drafts,
+        error=summary_error,
+        tasks=outcomes,
+    )
+    summary_path = run_dir / "validation_summary.json"
+    redacted_payload = redact_value(summary.model_dump(mode="json"), project_root=root_path)
+    summary_path.write_text(json.dumps(redacted_payload, indent=2) + "\n", encoding="utf-8")
+    return summary, summary_path
