@@ -16,6 +16,7 @@ from codeforge.factory.drafter import (
     DEFAULT_MAX_TOTAL_TOKENS,
 )
 from codeforge.sandbox import redact_text, validate_all_tasks, validate_task
+from codeforge.services.ai_provider import AIProviderError
 from codeforge.services.gemini_client import GeminiClient
 
 app = typer.Typer(name="codeforge", help="CodeForge AI Coding Task Factory CLI")
@@ -215,7 +216,7 @@ def draft_cmd(
             max_total_tokens=max_total_tokens,
             docker_timeout_sec=docker_timeout_sec,
         )
-    except (ValueError, FileExistsError, RuntimeError) as exc:
+    except (ValueError, FileExistsError, RuntimeError, AIProviderError) as exc:
         err_safe = redact_text(str(exc), project_root=root)
         console.print(f"[red]Draft aborted:[/red] {err_safe}")
         raise typer.Exit(code=2) from exc

@@ -735,10 +735,6 @@ async def _draft_task_async(
     base_files = load_base_click_sources(root_path, click_source_dir=click_source_dir)
     relevant_sources = select_relevant_click_sources(base_files, clean_area)
 
-    spec_dir.mkdir(parents=True, exist_ok=False)
-    raw_dir = spec_dir / "raw_replies"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-
     usage_total = TokenUsage()
     attempts: list[DraftAttemptRecord] = []
     all_reasons: list[str] = []
@@ -753,6 +749,7 @@ async def _draft_task_async(
     feature_rel = f"tests/test_{draft_id}.py"
 
     final_outcome = "rejected"
+    has_model_output = False
     winning_payload: (
         tuple[
             str,
@@ -765,7 +762,13 @@ async def _draft_task_async(
 
     import hashlib
 
+    def _ensure_spec_dir() -> None:
+        if not spec_dir.exists():
+            spec_dir.mkdir(parents=True, exist_ok=False)
+        (spec_dir / "raw_replies").mkdir(parents=True, exist_ok=True)
+
     def _save_raw(attempt_idx: int, model_name: str, text: str, usage: TokenUsage) -> str:
+        _ensure_spec_dir()
         rel = f"raw_replies/attempt_{attempt_idx}.json"
         payload = redact_value(
             {
@@ -797,20 +800,13 @@ async def _draft_task_async(
             )
         except AIProviderError as exc:
             msg = redact_text(f"AI initial generation failed: {exc}", project_root=root_path)
-            all_reasons.append(msg)
-            raw_rel = _save_raw(0, model_used, f"ERROR: {msg}", TokenUsage())
-            attempts.append(
-                DraftAttemptRecord(
-                    attempt=0,
-                    kind="initial",
-                    model=model_used,
-                    provider=provider.provider_name,
-                    raw_reply_path=raw_rel,
-                    passed=False,
-                    rejection_reasons=[msg],
-                )
-            )
-            resp0 = None
+            raise type(exc)(msg) from exc
+
+        if resp0.parsed is None:
+            raise AIProviderError("AI initial generation returned no structured payload.")
+
+        has_model_output = True
+        _ensure_spec_dir()
 
         if resp0 is not None and resp0.parsed is not None:
             model_used = resp0.model
@@ -1150,6 +1146,8 @@ async def _draft_task_async(
         return report, report_path
     finally:
         shutil.rmtree(tmp_docker_dir, ignore_errors=True)
+        if not has_model_output and spec_dir.exists():
+            shutil.rmtree(spec_dir, ignore_errors=True)
 
 
 def draft_task(

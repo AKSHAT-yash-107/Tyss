@@ -26,13 +26,23 @@ from codeforge.factory import (
     verify_draft_in_docker,
 )
 from codeforge.sandbox import validate_all_tasks
-from codeforge.schemas import DraftRepairPayload, DraftSpecPayload, Rule, SourceEditBlock
+from codeforge.schemas import (
+    DraftAttemptRecord,
+    DraftMutantSpec,
+    DraftRepairPayload,
+    DraftReport,
+    DraftSpecPayload,
+    Rule,
+    SourceEditBlock,
+)
 from codeforge.services.ai_provider import (
     AIProviderError,
     AIRequestOptions,
     AIResponse,
+    AITimeoutError,
     TokenUsage,
 )
+from codeforge.services.gemini_client import GeminiClient, build_gemini_response_schema
 
 
 def _setup_base_click_tree(root: Path) -> Path:
@@ -432,17 +442,52 @@ def test_draft_token_budget_limit_and_cli_with_fake_provider(
     assert report["outcome"] == "rejected"
     assert any("Total token budget exceeded" in r for r in report["rejection_reasons"])
 
-    # Verify AIProviderError is recorded safely without crashing
-    err_provider = _FakeAIProvider(lambda *a: AIProviderError("rate limited"))
-    rep_err, _ = draft_task(
+    # Pre-output failures (AIProviderError / AITimeoutError) must NOT leave specs/<id>/ behind
+    # so the same draft_id can be retried cleanly.
+    err_provider = _FakeAIProvider(lambda *a: AITimeoutError("request timed out"))
+    with pytest.raises(AITimeoutError, match="AI initial generation failed"):
+        draft_task(
+            "err_draft",
+            area="types",
+            provider=err_provider,
+            root=tmp_path,
+            click_source_dir=click_dir,
+        )
+    assert not (tmp_path / "specs" / "err_draft").exists()
+
+    # Same draft_id can now be retried cleanly without FileExistsError.
+    retry_provider = _FakeAIProvider(
+        lambda idx, p, s, o: (_valid_initial_payload(), "init", TokenUsage(total_tokens=10))
+    )
+    rep_retry, rep_retry_path = draft_task(
         "err_draft",
         area="types",
-        provider=err_provider,
+        provider=retry_provider,
         root=tmp_path,
         click_source_dir=click_dir,
+        docker_verifier=lambda **k: DockerDraftCheckResult(
+            passed=True,
+            nop_passed_tests=[],
+            test_broken=False,
+            reasons=[],
+            logs="ok",
+        ),
     )
-    assert rep_err.outcome == "rejected"
-    assert any("AI initial generation failed" in r for r in rep_err.rejection_reasons)
+    assert rep_retry.outcome == "draft_ready"
+    assert rep_retry_path.is_file()
+
+    # CLI also cleans up on pre-output error and allows retry
+    monkeypatch.setattr(
+        "codeforge.cli.GeminiClient",
+        lambda settings=None: _FakeAIProvider(lambda *a: AIProviderError("400 schema rejected")),
+    )
+    cli_fail = CliRunner().invoke(
+        cli_app,
+        ["draft", "cli_retry", "--area", "types", "--root", str(tmp_path)],
+    )
+    assert cli_fail.exit_code == 2
+    assert "Draft aborted" in cli_fail.output
+    assert not (tmp_path / "specs" / "cli_retry").exists()
 
 
 def test_select_relevant_click_sources_and_docker_nop_enforcement(
@@ -490,3 +535,113 @@ def test_select_relevant_click_sources_and_docker_nop_enforcement(
     assert dres.test_broken
     assert dres.nop_passed_tests == ["tests.test_x::test_passes"]
     assert captured_cmds
+
+
+def _walk_schema_keys(node: Any) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(node, dict):
+        for k, v in node.items():
+            keys.add(str(k))
+            keys.update(_walk_schema_keys(v))
+    elif isinstance(node, list):
+        for item in node:
+            keys.update(_walk_schema_keys(item))
+    return keys
+
+
+async def test_gemini_draft_schemas_strip_unsupported_keywords_and_keep_strict_validation() -> None:
+    from google.genai import _transformers as genai_transformers
+
+    forbidden_keys = {
+        "additionalProperties",
+        "additional_properties",
+        "$ref",
+        "$defs",
+        "$schema",
+        "$id",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "const",
+        "allOf",
+        "oneOf",
+        "not",
+    }
+    draft_models = (
+        DraftSpecPayload,
+        DraftRepairPayload,
+        DraftMutantSpec,
+        DraftAttemptRecord,
+        DraftReport,
+        SourceEditBlock,
+        Rule,
+    )
+    for model_cls in draft_models:
+        sanitized = build_gemini_response_schema(model_cls)
+        raw_keys = _walk_schema_keys(sanitized)
+        assert not (raw_keys & forbidden_keys), (
+            f"{model_cls.__name__} sanitized schema leaked forbidden keys: "
+            f"{sorted(raw_keys & forbidden_keys)}"
+        )
+
+        sdk_schema = genai_transformers.t_schema(None, sanitized).model_dump(
+            by_alias=True, exclude_none=True
+        )
+        sdk_keys = _walk_schema_keys(sdk_schema)
+        assert not (sdk_keys & forbidden_keys), (
+            f"{model_cls.__name__} SDK Schema leaked forbidden keys: "
+            f"{sorted(sdk_keys & forbidden_keys)}"
+        )
+
+    # Verify GeminiClient sends the sanitized schema while enforcing strict extra="forbid" locally
+    sent_configs: list[Any] = []
+    valid_json = _valid_initial_payload().model_dump_json()
+
+    class _FakeModels:
+        def __init__(self, reply_text: str) -> None:
+            self._reply_text = reply_text
+
+        async def generate_content(self, *, model: str, contents: str, config: Any) -> Any:
+            sent_configs.append(config)
+            return SimpleNamespace(
+                text=self._reply_text,
+                parsed=None,
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=10,
+                    candidates_token_count=20,
+                    total_token_count=30,
+                ),
+            )
+
+    fake_genai_valid = SimpleNamespace(aio=SimpleNamespace(models=_FakeModels(valid_json)))
+    client_ok = GeminiClient(client=fake_genai_valid)  # type: ignore[arg-type]
+    resp = await client_ok.generate_structured("prompt", DraftSpecPayload)
+    assert isinstance(resp.parsed, DraftSpecPayload)
+    assert len(sent_configs) == 1
+    assert isinstance(sent_configs[0].response_schema, dict)
+    assert not (_walk_schema_keys(sent_configs[0].response_schema) & forbidden_keys)
+
+    bad_payload = json.loads(valid_json)
+    bad_payload["unexpected_extra"] = "should be rejected locally"
+    fake_genai_extra = SimpleNamespace(
+        aio=SimpleNamespace(models=_FakeModels(json.dumps(bad_payload)))
+    )
+    client_bad = GeminiClient(client=fake_genai_extra)  # type: ignore[arg-type]
+    with pytest.raises(AIProviderError, match="Extra inputs are not permitted"):
+        await client_bad.generate_structured("prompt", DraftSpecPayload)
+
+    # Verify httpx2 transport errors wrap cleanly into AIProviderError
+    import httpx2  # type: ignore[import-not-found]
+
+    from codeforge.config import get_settings
+
+    class _ConnectErrorModels:
+        async def generate_content(self, **kwargs: Any) -> Any:
+            raise httpx2.ConnectError("[Errno 11001] getaddrinfo failed")
+
+    no_retry_settings = get_settings().model_copy(update={"gemini_max_retries": 0})
+    client_net_err = GeminiClient(
+        settings=no_retry_settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_ConnectErrorModels())),  # type: ignore[arg-type]
+    )
+    with pytest.raises(AIProviderError, match="getaddrinfo failed"):
+        await client_net_err.generate_structured("prompt", DraftSpecPayload)

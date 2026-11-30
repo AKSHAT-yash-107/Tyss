@@ -6,10 +6,16 @@ from typing import Any
 
 import httpx
 import structlog
+
+try:
+    import httpx2  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    httpx2 = None
+
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from tenacity import (
     AsyncRetrying,
     retry_if_exception_type,
@@ -30,6 +36,17 @@ from codeforge.services.ai_provider import (
 )
 
 logger = structlog.get_logger(__name__)
+
+_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
+    (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, httpx2.TimeoutException)
+    if httpx2 is not None
+    else (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)
+)
+_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+    (httpx.HTTPError, httpx2.HTTPError, OSError)
+    if httpx2 is not None
+    else (httpx.HTTPError, OSError)
+)
 
 
 class _TransientGeminiError(AIProviderError):
@@ -73,6 +90,77 @@ def _is_retryable_api_error(exc: genai_errors.APIError) -> bool:
     """Return True if a Gemini APIError is transient (429 or 5xx)."""
     code = getattr(exc, "code", None)
     return _is_rate_limit_error(exc) or (isinstance(code, int) and 500 <= code < 600)
+
+
+_UNSUPPORTED_SCHEMA_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "additional_properties",
+        "$defs",
+        "$schema",
+        "$id",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+    }
+)
+
+
+def _sanitize_schema_node(
+    node: Any,
+    defs: dict[str, Any],
+    seen_refs: frozenset[str],
+) -> Any:
+    """Recursively resolve $ref entries and strip keys rejected by the Gemini API."""
+    if isinstance(node, list):
+        return [_sanitize_schema_node(item, defs, seen_refs) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    if "$ref" in node:
+        ref = node["$ref"]
+        if not isinstance(ref, str) or not ref.startswith("#/$defs/"):
+            raise ValueError(f"Unsupported or unresolved JSON schema $ref: {ref!r}")
+        ref_name = ref[len("#/$defs/") :]
+        if ref_name in seen_refs:
+            raise ValueError(f"Cyclic JSON schema $ref detected: {ref!r}")
+        if ref_name not in defs:
+            raise ValueError(f"Unresolved JSON schema $ref target: {ref!r}")
+        resolved = _sanitize_schema_node(defs[ref_name], defs, seen_refs | {ref_name})
+        if not isinstance(resolved, dict):
+            return resolved
+        merged = dict(resolved)
+        for key, value in node.items():
+            if key == "$ref" or key in _UNSUPPORTED_SCHEMA_KEYS:
+                continue
+            merged[key] = _sanitize_schema_node(value, defs, seen_refs)
+        return merged
+
+    cleaned: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in _UNSUPPORTED_SCHEMA_KEYS:
+            continue
+        if key == "const":
+            cleaned["enum"] = [value]
+            continue
+        if key == "properties" and isinstance(value, dict):
+            cleaned[key] = {
+                prop_name: _sanitize_schema_node(prop_schema, defs, seen_refs)
+                for prop_name, prop_schema in value.items()
+            }
+        else:
+            cleaned[key] = _sanitize_schema_node(value, defs, seen_refs)
+    return cleaned
+
+
+def build_gemini_response_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
+    """Build a Gemini-compatible JSON schema by resolving $defs and stripping extra guards."""
+    raw_schema = model_cls.model_json_schema()
+    defs = raw_schema.get("$defs")
+    defs_map = defs if isinstance(defs, dict) else {}
+    sanitized = _sanitize_schema_node(raw_schema, defs_map, frozenset())
+    if not isinstance(sanitized, dict):
+        raise ValueError(f"Expected dict schema for {model_cls.__name__}")
+    return sanitized
 
 
 class GeminiClient:
@@ -220,7 +308,10 @@ class GeminiClient:
             config_kwargs["max_output_tokens"] = options.max_output_tokens
         if response_schema is not None:
             config_kwargs["response_mime_type"] = "application/json"
-            config_kwargs["response_schema"] = response_schema
+            if isinstance(response_schema, type) and issubclass(response_schema, BaseModel):
+                config_kwargs["response_schema"] = build_gemini_response_schema(response_schema)
+            else:
+                config_kwargs["response_schema"] = response_schema
         config = genai_types.GenerateContentConfig(**config_kwargs)
 
         started = time.perf_counter()
@@ -245,7 +336,7 @@ class GeminiClient:
             cause = exc.cause
             if exc.is_rate_limit:
                 raise AIRateLimitError(f"Gemini rate limit exceeded: {cause}") from cause
-            if isinstance(cause, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
+            if isinstance(cause, _TIMEOUT_ERRORS):
                 raise AITimeoutError(
                     f"Gemini request timed out after {timeout_sec}s: {cause}"
                 ) from cause
@@ -283,9 +374,9 @@ class GeminiClient:
             raise AIProviderError(
                 f"Gemini API error ({getattr(exc, 'code', 'unknown')}): {exc}"
             ) from exc
-        except (TimeoutError, httpx.TimeoutException) as exc:
+        except _TIMEOUT_ERRORS as exc:
             logger.warning("gemini_timeout", timeout_sec=timeout_sec)
             raise _TransientGeminiError(exc) from exc
-        except httpx.HTTPError as exc:
+        except _TRANSPORT_ERRORS as exc:
             logger.warning("gemini_transport_error", error=str(exc))
             raise _TransientGeminiError(exc) from exc
