@@ -1,0 +1,41 @@
+version = "1.0"
+artifacts = ["/workspace"]
+
+[task]
+name = "codeforge/task4_option_alias"
+version = "0.1.0"
+description = "Implement deprecated_alias support for click.Option in pallets/click 8.5.1"
+keywords = ["python", "click", "cli", "option", "deprecation", "alias"]
+
+[metadata]
+repo = "pallets/click"
+repo_url = "https://github.com/pallets/click"
+license = "BSD-3-Clause"
+base_version = "8.5.1"
+base_commit = "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1"
+feature = "task4_option_alias"
+reference_patch_sha256 = "39a1f71b9f95244385f9d68bd8e9ad7b43fb0c75ed1e75592f943f1ccf7b5093"
+
+[agent]
+timeout_sec = 600.0
+user = "agent"
+network_mode = "no-network"
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+workdir = "/workspace"
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 600.0
+environment_mode = "separate"
+
+[verifier.environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+network_mode = "no-network"

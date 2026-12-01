@@ -1,0 +1,166 @@
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -110,6 +110,35 @@
+     if isinstance(deprecated, str):
+         return f"({label}: {deprecated})"
+     return f"({label})"
++
++
++def _validate_deprecated_alias_seq(
++    deprecated_alias: cabc.Sequence[str] | None,
++    canonical_opts: set[str],
++) -> list[str]:
++    if deprecated_alias is None:
++        return []
++    if isinstance(deprecated_alias, (str, bytes)) or not isinstance(
++        deprecated_alias, cabc.Sequence
++    ):
++        raise TypeError(
++            "'deprecated_alias' must be a sequence of option strings."
++        )
++    out: list[str] = []
++    for alias in deprecated_alias:
++        if not isinstance(alias, str):
++            raise TypeError("Each deprecated alias must be a string.")
++        split_char = ";" if alias.startswith("/") else "/"
++        if not alias or any(c.isspace() for c in alias) or split_char in alias:
++            raise ValueError(f"Invalid deprecated alias: {alias!r}")
++        prefix, body = _split_opt(alias)
++        if not prefix or not body:
++            raise ValueError(f"Invalid deprecated alias prefix: {alias!r}")
++        if alias in canonical_opts:
++            raise ValueError(f"Alias {alias!r} duplicates canonical option.")
++        if alias not in out:
++            out.append(alias)
++    return out
+ 
+ 
+ def _format_deprecated_suffix(deprecated: bool | str) -> str:
+@@ -2979,6 +3008,7 @@
+     show_default: bool | str | None
+     show_choices: bool
+     show_envvar: bool
++    deprecated_alias: list[str]
+ 
+     def __init__(
+         self,
+@@ -2999,6 +3029,7 @@
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        deprecated_alias: cabc.Sequence[str] | None = None,
+         **attrs: t.Any,
+     ) -> None:
+         super().__init__(
+@@ -3053,6 +3084,9 @@
+         self.show_default = show_default
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
++        self.deprecated_alias = _validate_deprecated_alias_seq(
++            deprecated_alias, set(self.opts) | set(self.secondary_opts)
++        )
+ 
+         # Phase 5: validate. Raises on illegal kwarg combinations.
+         self._validate(prompt, deprecated)
+@@ -3364,6 +3398,35 @@
+                 nargs=self.nargs,
+             )
+ 
++        if self.deprecated_alias:
++            alias_map = getattr(ctx, "_alias_warning_map", None)
++            if alias_map is not None:
++                alias_map.pop(id(self), None)
++            parser.add_option(
++                obj=self,
++                opts=self.deprecated_alias,
++                dest=self.name,
++                action=action,
++                nargs=self.nargs,
++                const=self.flag_activation_value if self.is_flag else None,
++                alias_labels=self.deprecated_alias,
++            )
++
++    def handle_parse_result(
++        self, ctx: Context, opts: cabc.Mapping[str, t.Any], args: list[str]
++    ) -> tuple[t.Any, list[str]]:
++        alias_map = getattr(ctx, "_alias_warning_map", None)
++        used = alias_map.pop(id(self), ()) if alias_map is not None else ()
++        if used and not ctx.resilient_parsing:
++            canonical = next((o for o in self.opts if o.startswith("--")), self.opts[0])
++            for alias in used:
++                msg = _(
++                    "DeprecationWarning: Option {alias!r} is deprecated;"
++                    " use {canonical!r} instead."
++                ).format(alias=alias, canonical=canonical)
++                echo(style(msg, fg="red"), err=True)
++        return super().handle_parse_result(ctx, opts, args)
++
+     def get_help_spec(self, ctx: Context) -> str:
+         """Returns the left column of the option's help record: its spellings
+         and metavar, like ``-v, --verbose`` or ``-c, --config TEXT``.
+--- a/src/click/parser.py
++++ b/src/click/parser.py
+@@ -259,6 +259,7 @@
+ 
+         self._short_opt: dict[str, _Option] = {}
+         self._long_opt: dict[str, _Option] = {}
++        self._alias_display_map: dict[tuple[int, str], str] = {}
+         self._opt_prefixes = {"-", "--"}
+         self._args: list[_Argument] = []
+ 
+@@ -270,6 +271,7 @@
+         action: str | None = None,
+         nargs: int = 1,
+         const: t.Any | None = None,
++        alias_labels: cabc.Sequence[str] | None = None,
+     ) -> None:
+         """Adds a new option named `dest` to the parser.  The destination
+         is not inferred (unlike with optparse) and needs to be explicitly
+@@ -279,7 +281,11 @@
+         The `obj` can be used to identify the option in the order list
+         that is returned from the parser.
+         """
+-        opts = [_normalize_opt(opt, self.ctx) for opt in opts]
++        raw_opts = list(opts)
++        opts = [_normalize_opt(opt, self.ctx) for opt in raw_opts]
++        if alias_labels is not None:
++            for norm, orig in zip(opts, alias_labels, strict=True):
++                self._alias_display_map[(id(obj), norm)] = orig
+         option = _Option(obj, opts, dest, action=action, nargs=nargs, const=const)
+         self._opt_prefixes.update(option.prefixes)
+         for opt in option._short_opts:
+@@ -385,6 +391,7 @@
+         else:
+             value = UNSET
+ 
++        self._record_if_alias(option.obj, opt)
+         option.process(value, state)
+ 
+     def _match_short_opt(self, arg: str, state: _ParsingState) -> None:
+@@ -415,6 +422,7 @@
+             else:
+                 value = UNSET
+ 
++            self._record_if_alias(option.obj, opt)
+             option.process(value, state)
+ 
+             if stop:
+@@ -426,6 +434,18 @@
+         # that can be achieved while still ignoring unknown arguments.
+         if self.ignore_unknown_options and unknown_options:
+             state.largs.append(f"{prefix}{''.join(unknown_options)}")
++
++    def _record_if_alias(self, obj: CoreOption, norm_opt: str) -> None:
++        label = self._alias_display_map.get((id(obj), norm_opt))
++        if label is None or self.ctx is None:
++            return
++        queue: dict[int, list[str]] = getattr(self.ctx, "_alias_warning_map", None)
++        if queue is None:
++            queue = {}
++            self.ctx._alias_warning_map = queue
++        seen = queue.setdefault(id(obj), [])
++        if label not in seen:
++            seen.append(label)
+ 
+     def _get_value_from_state(
+         self, option_name: str, option: _Option, state: _ParsingState

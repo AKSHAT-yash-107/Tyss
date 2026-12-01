@@ -1,0 +1,9 @@
+[
+  "tests/test_task4_option_alias.py::test_alias_resolution_and_warning_format",
+  "tests/test_task4_option_alias.py::test_alias_warning_timing_modes_and_resilient_parsing",
+  "tests/test_task4_option_alias.py::test_help_text_and_show_default_unaffected",
+  "tests/test_task4_option_alias.py::test_interaction_with_existing_deprecated_and_validation",
+  "tests/test_task4_option_alias.py::test_multiple_aliases_precedence_and_deduplicated_warnings",
+  "tests/test_task4_option_alias.py::test_opt_in_default_and_validation",
+  "tests/test_task4_option_alias.py::test_to_info_dict_unaffected"
+]
