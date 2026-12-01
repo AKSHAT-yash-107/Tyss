@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from codeforge.cli import app as cli_app
 from codeforge.factory import load_task_spec
 from codeforge.sandbox.docker_harness import (
+    collect_base_repo_symbols,
     collect_forbidden_leak_signatures,
     extract_added_python_definitions,
     run_command_with_timeout,
@@ -632,16 +633,26 @@ def test_leak_detection_covers_functions_async_nested_malformed_and_avoids_false
     # Modified Option.__init__ and dunders must not cause false positives on unmodified files
     assert not any("__init__" in s for s in fs_sigs["added_symbols"])
 
-    # 2. Duration spec: class Duration added, bare convert() is scoped to Duration.convert
+    # 2. Duration spec: class Duration added; without base filtering convert() is scoped
     dur_dir = Path(__file__).resolve().parent.parent / "specs" / "duration"
     dur_spec = load_task_spec(dur_dir)
-    dur_sigs = collect_forbidden_leak_signatures(dur_dir, tmp_path / "missing_dur", dur_spec)
+    dur_sigs = collect_forbidden_leak_signatures(
+        dur_dir, tmp_path / "missing_dur", dur_spec, base_sources={}
+    )
     assert "class Duration" in dur_sigs["added_symbols"]
     assert "def Duration.convert" in dur_sigs["added_symbols"]
     assert "def convert" not in dur_sigs["added_symbols"]
-    # Negative check: unrelated Choice.convert does not trigger Duration leak
+    # Negative check: unrelated Choice.convert does not trigger Duration leak (Python or Markdown)
     unrelated_src = "class Choice:\n    def convert(self, value):\n        return value\n"
     assert scan_python_source_for_leaks(unrelated_src, dur_sigs["added_symbols"]) == []
+    assert (
+        scan_python_source_for_leaks(
+            "```python\ndef convert():\n    pass\n```\n",
+            dur_sigs["added_symbols"],
+            is_python_file=False,
+        )
+        == []
+    )
 
     # 3. Class-only, function-only, async, and nested definitions extracted via AST
     mixed_patch = (
@@ -701,6 +712,100 @@ def test_leak_detection_covers_functions_async_nested_malformed_and_avoids_false
     assert scan_python_source_for_leaks(
         "def truncated_fn(:\n    broken syntax here", malformed_syms
     ) == ["def truncated_fn"]
+
+
+def test_leak_detection_excludes_base_commit_override_methods_and_keeps_qualified_fallback(
+    tmp_path: Path,
+) -> None:
+    fake_base_sources = {
+        "src/click/types.py": (
+            "class ParamType:\n"
+            "    def convert(self, value, param, ctx):\n        return value\n"
+            "    def to_info_dict(self):\n        return {}\n"
+        ),
+        "src/click/core.py": (
+            "class Parameter:\n"
+            "    def type_cast_value(self, ctx, value):\n        return value\n"
+            "    def process_value(self, ctx, value):\n        return value\n"
+        ),
+    }
+    base_syms = collect_base_repo_symbols(fake_base_sources)
+    assert ("def", "convert") in base_syms
+    assert ("def", "type_cast_value") in base_syms
+    assert ("def", "process_value") in base_syms
+
+    # Real duration & file_secrets specs filtered against base repo exclude override methods
+    root_repo = Path(__file__).resolve().parent.parent
+    dur_spec = load_task_spec(root_repo / "specs" / "duration")
+    dur_sigs = collect_forbidden_leak_signatures(
+        root_repo / "specs" / "duration",
+        tmp_path / "t_dur",
+        dur_spec,
+        base_sources=fake_base_sources,
+    )
+    assert "class Duration" in dur_sigs["added_symbols"]
+    assert "class DurationInfoDict" in dur_sigs["added_symbols"]
+    assert "def _scan_duration_expression" in dur_sigs["added_symbols"]
+    assert "def Duration._parse_bound" in dur_sigs["added_symbols"]
+    assert not any(s.endswith((" convert", ".convert")) for s in dur_sigs["added_symbols"])
+    assert not any(
+        s.endswith((" to_info_dict", ".to_info_dict")) for s in dur_sigs["added_symbols"]
+    )
+
+    fs_spec = load_task_spec(root_repo / "specs" / "file_secrets")
+    fs_sigs = collect_forbidden_leak_signatures(
+        root_repo / "specs" / "file_secrets",
+        tmp_path / "t_fs",
+        fs_spec,
+        base_sources=fake_base_sources,
+    )
+    assert "def _candidate_envvar_names" in fs_sigs["added_symbols"]
+    assert "def _read_envvar_file" in fs_sigs["added_symbols"]
+    assert "def type_cast_value" not in fs_sigs["added_symbols"]
+    assert "def process_value" not in fs_sigs["added_symbols"]
+
+    # Common base override names alone must never trigger a leak in .py or .md files
+    doc_with_overrides = (
+        "```python\n"
+        "class Custom(click.Option):\n"
+        "    def convert(self, v, p, c): return v\n"
+        "    def type_cast_value(self, ctx, value): return value\n"
+        "    def process_value(self, ctx, value): return value\n"
+        "```\n"
+    )
+    assert (
+        scan_python_source_for_leaks(
+            doc_with_overrides, dur_sigs["added_symbols"], is_python_file=False
+        )
+        == []
+    )
+    assert (
+        scan_python_source_for_leaks(
+            doc_with_overrides, fs_sigs["added_symbols"], is_python_file=False
+        )
+        == []
+    )
+
+    # Qualified new symbol Duration._parse_bound never matches bare _parse_bound alone in .md
+    assert (
+        scan_python_source_for_leaks(
+            "def _parse_bound():\n    pass\n",
+            dur_sigs["added_symbols"],
+            is_python_file=False,
+        )
+        == []
+    )
+    # Matching Duration + _parse_bound together OR top-level _scan_duration_expression IS caught
+    assert "def Duration._parse_bound" in scan_python_source_for_leaks(
+        "class Duration:\n    def _parse_bound(self):\n        pass\n",
+        dur_sigs["added_symbols"],
+        is_python_file=False,
+    )
+    assert "def _scan_duration_expression" in scan_python_source_for_leaks(
+        "```python\ndef _scan_duration_expression(raw):\n    pass\n```\n",
+        dur_sigs["added_symbols"],
+        is_python_file=False,
+    )
 
 
 def test_key_aware_redaction_preserves_diagnostics_and_redacts_nested_secrets(

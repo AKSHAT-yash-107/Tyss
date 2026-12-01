@@ -13,6 +13,7 @@ import subprocess
 import textwrap
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -353,13 +354,69 @@ def extract_added_python_definitions(patch_text: str) -> list[str]:
     return sorted(set(signatures))
 
 
+def collect_base_repo_symbols(base_files: Mapping[str, str]) -> set[tuple[str, str]]:
+    """Run extract_added_python_definitions on unpatched base .py files to build an allowlist."""
+    base_symbols: set[tuple[str, str]] = set()
+    for rel_path, content in sorted(base_files.items()):
+        if not rel_path.endswith(".py"):
+            continue
+        lines = content.replace("\r\n", "\n").splitlines()
+        if not lines:
+            continue
+        synthetic_diff = (
+            f"--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{len(lines)} @@\n"
+            + "\n".join(f"+{line}" for line in lines)
+            + "\n"
+        )
+        for sig in extract_added_python_definitions(synthetic_diff):
+            kind_part, ident_part = sig.rsplit(" ", 1)
+            base_symbols.add((kind_part, ident_part.split(".")[-1]))
+    return base_symbols
+
+
+def filter_leak_symbols_against_base(
+    added_symbols: list[str],
+    base_symbols: set[tuple[str, str]],
+) -> list[str]:
+    """Exclude symbols whose leaf (kind, name) already exists in the unpatched base repo."""
+    if not base_symbols:
+        return list(added_symbols)
+    kept: list[str] = []
+    for sig in added_symbols:
+        kind_part, ident_part = sig.rsplit(" ", 1)
+        leaf = ident_part.split(".")[-1]
+        if (kind_part, leaf) in base_symbols:
+            continue
+        kept.append(sig)
+    return kept
+
+
+def _fallback_header_matches(source: str, kind_part: str, ident_part: str) -> bool:
+    """Match definition headers without ever stripping a qualified name down to its leaf alone."""
+    ident_parts = ident_part.split(".")
+    leaf_name = ident_parts[-1]
+    kind_regex = r"async\s+def" if kind_part == "async def" else re.escape(kind_part)
+    if len(ident_parts) == 1:
+        return bool(re.search(rf"(?m)^\s*{kind_regex}\s+{re.escape(leaf_name)}\b", source))
+
+    qualified_re = re.compile(rf"(?m)^\s*{kind_regex}\s+{re.escape(ident_part)}\b")
+    if qualified_re.search(source):
+        return True
+    ancestors_ok = all(
+        re.search(rf"(?m)^\s*(?:class|async\s+def|def)\s+{re.escape(anc)}\b", source)
+        for anc in ident_parts[:-1]
+    )
+    leaf_ok = re.search(rf"(?m)^\s*{kind_regex}\s+{re.escape(leaf_name)}\b", source)
+    return bool(ancestors_ok and leaf_ok)
+
+
 def scan_python_source_for_leaks(
     source: str,
     forbidden_signatures: list[str],
     *,
     is_python_file: bool = True,
 ) -> list[str]:
-    """Check source text for leaked solution definitions using AST first, regex fallback."""
+    """Check source text for leaked solution definitions using AST first, qualified fallback."""
     if not forbidden_signatures:
         return []
 
@@ -382,26 +439,46 @@ def scan_python_source_for_leaks(
             if sig in ast_defs:
                 found_sigs.append(sig)
             continue
-        # Non-Python or malformed/incomplete Python fallback: match line-anchored def/class headers.
         parts = sig.rsplit(" ", 1)
         if len(parts) != 2:
             continue
         kind_part, ident_part = parts
-        leaf_name = ident_part.split(".")[-1]
-        kind_regex = r"async\s+def" if kind_part == "async def" else re.escape(kind_part)
-        header_re = re.compile(rf"(?m)^\s*{kind_regex}\s+{re.escape(leaf_name)}\b")
-        if header_re.search(source):
+        if _fallback_header_matches(source, kind_part, ident_part):
             found_sigs.append(sig)
 
     return found_sigs
+
+
+def _load_local_base_sources(
+    spec_dir: Path,
+    spec: TaskSpec,
+    base_repo_dir: Path | None,
+) -> dict[str, str]:
+    target_dir = base_repo_dir
+    if target_dir is None and spec.repo == "pallets/click" and spec_dir.parent.name == "specs":
+        cached_click = spec_dir.resolve().parent.parent / "data" / "click_base"
+        if cached_click.is_dir():
+            target_dir = cached_click
+    if target_dir is None or not target_dir.is_dir():
+        return {}
+    sources: dict[str, str] = {}
+    for py_path in sorted(target_dir.rglob("*.py")):
+        if py_path.is_symlink() or not py_path.is_file():
+            continue
+        rel = py_path.relative_to(target_dir).as_posix()
+        sources[rel] = py_path.read_text(encoding="utf-8", errors="ignore")
+    return sources
 
 
 def collect_forbidden_leak_signatures(
     spec_dir: Path,
     task_dir: Path,
     spec: TaskSpec,
+    *,
+    base_repo_dir: Path | None = None,
+    base_sources: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Build spec-derived forbidden hashes, test signatures, and solution defs."""
+    """Build spec-derived forbidden hashes, test signatures, and truly new solution defs."""
     forbidden_hashes: dict[str, str] = {}
 
     candidates: list[tuple[str, Path]] = [
@@ -425,6 +502,16 @@ def collect_forbidden_leak_signatures(
         if label in ("reference_patch", "alternative_patch"):
             added_symbols.update(extract_added_python_definitions(text))
 
+    resolved_base_sources = (
+        dict(base_sources)
+        if base_sources is not None
+        else _load_local_base_sources(spec_dir, spec, base_repo_dir)
+    )
+    base_symbols = (
+        collect_base_repo_symbols(resolved_base_sources) if resolved_base_sources else set()
+    )
+    filtered_symbols = filter_leak_symbols_against_base(sorted(added_symbols), base_symbols)
+
     test_src = (spec_dir / spec.feature_test_path).read_text(encoding="utf-8")
     tree = ast.parse(test_src)
     test_defs = [
@@ -445,7 +532,7 @@ def collect_forbidden_leak_signatures(
             "/solutions",
             "/mutants",
         ],
-        "added_symbols": sorted(added_symbols),
+        "added_symbols": filtered_symbols,
         "feature_test_defs": sorted(set(test_defs)),
         "workdir": spec.container.workdir,
         "base_commit": spec.base_commit,
@@ -480,6 +567,7 @@ leaks = []
 
 def _walk_defs(tree):
     defs = set()
+    leaf_pairs = set()
     def _visit(node, stack):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -491,11 +579,70 @@ def _walk_defs(tree):
                 qual = ".".join([*stack, child.name]) if stack else child.name
                 defs.add(f"{kind} {child.name}")
                 defs.add(f"{kind} {qual}")
+                leaf_pairs.add((kind, child.name))
                 _visit(child, [*stack, child.name])
             else:
                 _visit(child, stack)
     _visit(tree, [])
-    return defs
+    return defs, leaf_pairs
+
+def _collect_base_symbols(workdir, base_commit):
+    ls_res = subprocess.run(
+        [
+            "git",
+            "-c",
+            "safe.directory=*",
+            "-C",
+            str(workdir),
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            base_commit,
+        ],
+        capture_output=True,
+        check=False,
+    )
+    base_pairs = set()
+    if ls_res.returncode != 0:
+        return base_pairs
+    header_re = re.compile(r"^\s*(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+    for raw_rel in ls_res.stdout.split(b"\x00"):
+        rel = raw_rel.decode("utf-8", errors="ignore")
+        if not rel.endswith(".py"):
+            continue
+        show_res = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", str(workdir), "show", f"{base_commit}:{rel}"],
+            capture_output=True,
+            check=False,
+        )
+        if show_res.returncode != 0:
+            continue
+        src = show_res.stdout.decode("utf-8", errors="ignore")
+        try:
+            _defs, pairs = _walk_defs(ast.parse(src))
+            base_pairs.update(pairs)
+        except SyntaxError:
+            for ln in src.splitlines():
+                m = header_re.match(ln)
+                if m:
+                    base_pairs.add((" ".join(m.group(1).split()), m.group(2)))
+    return base_pairs
+
+def _fallback_matches(text, kind_part, ident_part):
+    parts = ident_part.split(".")
+    leaf = parts[-1]
+    kind_re = r"async\s+def" if kind_part == "async def" else re.escape(kind_part)
+    if len(parts) == 1:
+        return bool(re.search(rf"(?m)^\s*{kind_re}\s+{re.escape(leaf)}\b", text))
+    if re.search(rf"(?m)^\s*{kind_re}\s+{re.escape(ident_part)}\b", text):
+        return True
+    ancestors_ok = all(
+        re.search(rf"(?m)^\s*(?:class|async\s+def|def)\s+{re.escape(anc)}\b", text)
+        for anc in parts[:-1]
+    )
+    leaf_ok = re.search(rf"(?m)^\s*{kind_re}\s+{re.escape(leaf)}\b", text)
+    return bool(ancestors_ok and leaf_ok)
 
 def _scan_text(text, fname, added_symbols):
     hits = []
@@ -503,7 +650,7 @@ def _scan_text(text, fname, added_symbols):
     parsed = False
     if fname.endswith(".py"):
         try:
-            ast_defs = _walk_defs(ast.parse(text))
+            ast_defs, _ = _walk_defs(ast.parse(text))
             parsed = True
         except SyntaxError:
             parsed = False
@@ -513,9 +660,7 @@ def _scan_text(text, fname, added_symbols):
                 hits.append(sym)
             continue
         kind_part, ident_part = sym.rsplit(" ", 1)
-        leaf = ident_part.split(".")[-1]
-        kind_re = r"async\s+def" if kind_part == "async def" else re.escape(kind_part)
-        if re.search(rf"(?m)^\s*{kind_re}\s+{re.escape(leaf)}\b", text):
+        if _fallback_matches(text, kind_part, ident_part):
             hits.append(sym)
     return hits
 
@@ -548,7 +693,12 @@ if diff.returncode != 0 or diff.stdout.strip():
     leaks.append(f"nonempty_git_diff_against_base:{diff.returncode}:{diff.stderr.strip()}")
 
 forbidden_hashes = cfg["forbidden_hashes"]
-added_symbols = cfg["added_symbols"]
+base_symbols = _collect_base_symbols(workdir, cfg["base_commit"])
+added_symbols = [
+    sym
+    for sym in cfg["added_symbols"]
+    if (sym.rsplit(" ", 1)[0], sym.rsplit(" ", 1)[1].split(".")[-1]) not in base_symbols
+]
 test_defs = cfg["feature_test_defs"]
 
 scan_roots = [workdir, Path("/tmp"), Path("/home"), Path("/root")]
