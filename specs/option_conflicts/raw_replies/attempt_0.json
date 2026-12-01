@@ -1,0 +1,29 @@
+{
+  "attempt": 0,
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "selected_sections": [
+    "src/click/core.py:Command.format_options",
+    "src/click/core.py:class Option",
+    "src/click/core.py:Group.format_options",
+    "src/click/core.py:Command.get_help_option",
+    "src/click/core.py:Command.get_help_option_names",
+    "src/click/decorators.py:def custom_version_option",
+    "src/click/decorators.py:def option",
+    "src/click/decorators.py:def password_option",
+    "src/click/formatting.py:def join_options",
+    "src/click/parser.py:_OptionParser._process_args_for_options",
+    "src/click/parser.py:_OptionParser.add_option",
+    "src/click/parser.py:_Option.__init__",
+    "src/click/parser.py:_Option.takes_value",
+    "src/click/shell_completion.py:def _is_incomplete_option"
+  ],
+  "usage": {
+    "prompt_tokens": 14474,
+    "completion_tokens": 1155,
+    "total_tokens": 15629,
+    "cached_tokens": 11470,
+    "thoughts_tokens": 0
+  },
+  "raw_text": "{\n  \"title\": \"Option Conflicts and Mutually Exclusive Options\",\n  \"intro\": \"Support declaring option conflicts so that specified groups of options cannot be provided simultaneously on the command line.\",\n  \"rules\": [\n    {\n      \"rule_id\": \"R1\",\n      \"order\": 1,\n      \"title\": \"Mutually Exclusive Options via conflicts_with\",\n      \"details\": [\n        \"Option constructor accepts a conflicts_with parameter which takes a collection of option names or Option objects.\",\n        \"Providing conflicting options together on the command line raises a BadParameter or UsageError indicating the conflict.\"\n      ]\n    }\n  ],\n  \"source_edits\": [\n    {\n      \"path\": \"src/click/core.py\",\n      \"search\": \"    count: bool\\n    allow_from_autoenv: bool\",\n      \"replace\": \"    count: bool\\n    allow_from_autoenv: bool\\n    conflicts_with: cabc.Container[str | Option]\"\n    },\n    {\n      \"path\": \"src/click/core.py\",\n      \"search\": \"        show_choices: bool = True,\\n        show_envvar: bool = False,\\n        deprecated: bool | str = False,\\n        **attrs: t.Any,\\n    ) -> None:\",\n      \"replace\": \"        show_choices: bool = True,\\n        show_envvar: bool = False,\\n        deprecated: bool | str = False,\\n        conflicts_with: cabc.Container[str | Option] | None = None,\\n        **attrs: t.Any,\\n    ) -> None:\"\n    },\n    {\n      \"path\": \"src/click/core.py\",\n      \"search\": \"        self.show_default = show_default\\n        self.show_choices = show_choices\\n        self.show_envvar = show_envvar\",\n      \"replace\": \"        self.show_default = show_default\\n        self.show_choices = show_choices\\n        self.show_envvar = show_envvar\\n        self.conflicts_with = conflicts_with or ()\"\n    },\n    {\n      \"path\": \"src/click/core.py\",\n      \"search\": \"    def consume_value(\\n        self, ctx: Context, opts: cabc.Mapping[str, Parameter]\\n    ) -> tuple[t.Any, ParameterSource]:\",\n      \"replace\": \"    def consume_value(\\n        self, ctx: Context, opts: cabc.Mapping[str, Parameter]\\n    ) -> tuple[t.Any, ParameterSource]:\\n        if self.conflicts_with and self.name in ctx.params and ctx.get_parameter_source(self.name) == ParameterSource.COMMANDLINE:\\n            for conflict in self.conflicts_with:\\n                conflict_name = conflict.name if isinstance(conflict, Option) else conflict.lstrip(\\\"-\\\").replace(\\\"-\\\", \\\"_\\\")\\n                if conflict_name in ctx.params and ctx.get_parameter_source(conflict_name) == ParameterSource.COMMANDLINE:\\n                    raise BadParameter(f\\\"--{self.name.replace('_', '-')} is mutually exclusive with {conflict_name}.\\\")\"\n    }\n  ],\n  \"feature_test_code\": \"import pytest\\nfrom click.exceptions import BadParameter\\nfrom click.testing import CliRunner\\nimport click\\n\\ndef rule(*rule_ids):\\n    def decorator(fn):\\n        fn._rule_ids = rule_ids\\n        return fn\\n    return decorator\\n\\n@rule('R1')\\ndef test_option_conflicts():\\n    @click.command()\\n    @click.option('--foo', is_flag=True)\\n    @click.option('--bar', is_flag=True, conflicts_with=['--foo'])\\n    def cli(foo, bar):\\n        click.echo(f\\\"foo={foo}, bar={bar}\\\")\\n\\n    runner = CliRunner()\\n    result = runner.invoke(cli, ['--foo', '--bar'])\\n    assert result.exit_code != 0\\n    assert \\\"mutually exclusive\\\" in result.output\\n\",\n  \"mutants\": [\n    {\n      \"mutant_id\": \"M1\",\n      \"rule_id\": \"R1\",\n      \"description\": \"Mutant that ignores conflicts_with validation entirely.\",\n      \"edits\": [\n        {\n          \"path\": \"src/click/core.py\",\n          \"search\": \"    def consume_value(\\n        self, ctx: Context, opts: cabc.Mapping[str, Parameter]\\n    ) -> tuple[t.Any, ParameterSource]:\",\n          \"replace\": \"    def consume_value(\\n        self, ctx: Context, opts: cabc.Mapping[str, Parameter]\\n    ) -> tuple[t.Any, ParameterSource]:\\n        if False:\\n            pass\"\n        }\n      ]\n    }\n  ]\n}"
+}

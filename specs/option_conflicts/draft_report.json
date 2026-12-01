@@ -1,0 +1,106 @@
+{
+  "draft_id": "option_conflicts",
+  "area": "option conflicts and mutually exclusive options",
+  "spec_status": "draft",
+  "outcome": "draft_ready",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "temperature": 0.0,
+  "max_output_tokens_per_call": 8192,
+  "max_total_tokens": 100000,
+  "docker_timeout_sec": 600.0,
+  "total_tokens_used": 47492,
+  "frozen_rules_sha256": "df315c32686d3e9c55560a62f863fecf70941c78f648e786f4d4baa790e378b9",
+  "frozen_tests_sha256": "99da8adf71b5f73a65ced6274cce2e3519dfeb289b10fd1587157f4d55ee6b91",
+  "rejection_reasons": [],
+  "attempts": [
+    {
+      "attempt": 0,
+      "kind": "initial",
+      "model": "gemini-3.5-flash-lite",
+      "provider": "gemini",
+      "prompt_tokens": 14474,
+      "completion_tokens": 1155,
+      "total_tokens": 15629,
+      "raw_reply_path": "raw_replies/attempt_0.json",
+      "selected_sections": [
+        "src/click/core.py:Command.format_options",
+        "src/click/core.py:class Option",
+        "src/click/core.py:Group.format_options",
+        "src/click/core.py:Command.get_help_option",
+        "src/click/core.py:Command.get_help_option_names",
+        "src/click/decorators.py:def custom_version_option",
+        "src/click/decorators.py:def option",
+        "src/click/decorators.py:def password_option",
+        "src/click/formatting.py:def join_options",
+        "src/click/parser.py:_OptionParser._process_args_for_options",
+        "src/click/parser.py:_OptionParser.add_option",
+        "src/click/parser.py:_Option.__init__",
+        "src/click/parser.py:_Option.takes_value",
+        "src/click/shell_completion.py:def _is_incomplete_option"
+      ],
+      "passed": false,
+      "rejection_reasons": [
+        "Reference patch failed tests inside Docker."
+      ]
+    },
+    {
+      "attempt": 1,
+      "kind": "repair",
+      "model": "gemini-3.5-flash-lite",
+      "provider": "gemini",
+      "prompt_tokens": 15236,
+      "completion_tokens": 1190,
+      "total_tokens": 16426,
+      "raw_reply_path": "raw_replies/attempt_1.json",
+      "selected_sections": [
+        "src/click/core.py:Command.format_options",
+        "src/click/core.py:class Option",
+        "src/click/core.py:Group.format_options",
+        "src/click/core.py:Command.get_help_option",
+        "src/click/core.py:Command.get_help_option_names",
+        "src/click/decorators.py:def custom_version_option",
+        "src/click/decorators.py:def option",
+        "src/click/decorators.py:def password_option",
+        "src/click/formatting.py:def join_options",
+        "src/click/parser.py:_OptionParser._process_args_for_options",
+        "src/click/parser.py:_OptionParser.add_option",
+        "src/click/parser.py:_Option.__init__",
+        "src/click/parser.py:_Option.takes_value",
+        "src/click/shell_completion.py:def _is_incomplete_option"
+      ],
+      "passed": false,
+      "rejection_reasons": [
+        "Patch validation error: Search block for 'src/click/core.py' matched 0 times (must match exactly once)."
+      ]
+    },
+    {
+      "attempt": 2,
+      "kind": "repair",
+      "model": "gemini-3.5-flash-lite",
+      "provider": "gemini",
+      "prompt_tokens": 14621,
+      "completion_tokens": 816,
+      "total_tokens": 15437,
+      "raw_reply_path": "raw_replies/attempt_2.json",
+      "selected_sections": [
+        "src/click/core.py:Command.format_options",
+        "src/click/core.py:class Option",
+        "src/click/core.py:Group.format_options",
+        "src/click/core.py:Command.get_help_option",
+        "src/click/core.py:Command.get_help_option_names",
+        "src/click/decorators.py:def custom_version_option",
+        "src/click/decorators.py:def option",
+        "src/click/decorators.py:def password_option",
+        "src/click/formatting.py:def join_options",
+        "src/click/parser.py:_OptionParser._process_args_for_options",
+        "src/click/parser.py:_OptionParser.add_option",
+        "src/click/parser.py:_Option.__init__",
+        "src/click/parser.py:_Option.takes_value",
+        "src/click/shell_completion.py:def _is_incomplete_option"
+      ],
+      "passed": true,
+      "rejection_reasons": []
+    }
+  ]
+}
