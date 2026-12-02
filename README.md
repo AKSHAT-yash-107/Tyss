@@ -153,3 +153,10 @@ Current verified state:
 5. **Non-independent alternatives & public host repo:** `alternative.patch` files are authored in the same workflow as `solution.patch`, not independently. `specs/<task>/` contains solutions and hidden tests on the host repository (excluded only from Harbor agent images).
 6. **In-process Python verifier & unused stub packages:** Agent Python code under `src/` is imported in-process by `pytest` (mitigated via non-root `verifier`, `--network=none`, and protected `/logs/verifier` & `/tests`, though runtime Python monkeypatching within the test process remains an inherent risk). `src/codeforge/{github,benchmark,storage}/` remain unimplemented stubs alongside unused DB/Git dependencies in `pyproject.toml`. In `duration`, rule `R8` relies on Click's `Parameter.__init__` (`is_composite`/`arity`) behavior without a non-artificial `Duration`-only mutant.
 7. **Unchecked symlink/NUL pre-resolution on two secondary CLI paths:** `_draft_task_async` (`src/codeforge/factory/drafter.py`) resolves `root.resolve()` and `(root_path / "specs").resolve()` without explicit `is_symlink()`/NUL pre-checks on `root` and `specs/`, and `validate_all_tasks` (`src/codeforge/sandbox/validator.py`, backing `codeforge validate --all`) resolves `root` and `--output-dir` without the explicit symlink/NUL/protected-directory guards enforced on single-task `validate_task` and `build-task`.
+
+---
+
+## Licensing
+
+- **CodeForge:** Licensed under the MIT License (see [LICENSE](LICENSE)).
+- **Generated tasks:** Built on `pallets/click` `8.5.1`, which is licensed under the `BSD-3-Clause` License. Each generated `task.toml` records `license = "BSD-3-Clause"` for the Click-derived material.
