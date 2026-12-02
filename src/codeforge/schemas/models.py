@@ -491,6 +491,7 @@ class DraftAttemptRecord(BaseModel):
     completion_tokens: int = Field(default=0, ge=0)
     total_tokens: int = Field(default=0, ge=0)
     raw_reply_path: str
+    selected_sections: list[str] = Field(default_factory=list)
     passed: bool
     rejection_reasons: list[str] = Field(default_factory=list)
 

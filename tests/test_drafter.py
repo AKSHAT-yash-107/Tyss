@@ -20,6 +20,7 @@ from codeforge.factory import (
     apply_search_replace_blocks,
     draft_task,
     load_task_spec,
+    select_relevant_click_sections,
     select_relevant_click_sources,
     validate_draft_area,
     validate_draft_id,
@@ -225,6 +226,7 @@ def test_draft_success_writes_fixed_escaped_lf_files_and_skips_validate_all(
     assert loaded.container.verifier_network_mode == "no-network"
     assert loaded.container.agent_network_mode == "no-network"
     assert loaded.container.agent_allowed_hosts == []
+    assert loaded.container.apt_packages == ["less"]
     assert loaded.alternative_author and "non-independent" in loaded.alternative_author
 
     # Escaping prevented TOML injection
@@ -701,3 +703,169 @@ async def test_gemini_draft_schemas_strip_unsupported_keywords_and_keep_strict_v
     )
     with pytest.raises(AIProviderError, match="getaddrinfo failed"):
         await client_net_err.generate_structured("prompt", DraftSpecPayload)
+
+
+def test_select_relevant_click_sources_extracts_matching_sections_not_prefix(
+    tmp_path: Path,
+) -> None:
+    padding_block = "\n".join(
+        f"def unrelated_helper_{i}(x: int) -> int:\n"
+        f'    """Padding routine number {i} unrelated to parameters."""\n'
+        f"    return x + {i}\n"
+        for i in range(420)
+    )
+    assert len(padding_block) > 50_000
+
+    option_block = (
+        "class Option(Parameter):\n"
+        '    """Command-line Option definition placed past 50k chars."""\n\n'
+        "    def __init__(self, param_decls=None, **attrs):\n"
+        "        super().__init__(param_decls, **attrs)\n"
+        "        self.extra_flag = False\n\n"
+        "    def handle_parse_result(self, ctx, opts, args):\n"
+        "        return super().handle_parse_result(ctx, opts, args)\n"
+    )
+    core_text = f"import typing as t\n\n{padding_block}\n\n{option_block}"
+    click_dir = tmp_path / "large_click"
+    pkg = click_dir / "src" / "click"
+    pkg.mkdir(parents=True)
+    (pkg / "core.py").write_text(core_text, encoding="utf-8")
+    (pkg / "formatting.py").write_text(
+        "# Formatting module\ndef wrap_text(s: str) -> str:\n    return s\n",
+        encoding="utf-8",
+    )
+
+    base_files = {
+        "src/click/core.py": core_text,
+        "src/click/formatting.py": (pkg / "formatting.py").read_text(encoding="utf-8"),
+    }
+
+    selected = select_relevant_click_sources(base_files, "Option")
+    assert "src/click/core.py" in selected
+    assert "class Option(Parameter):" in selected["src/click/core.py"]
+    assert "def handle_parse_result" in selected["src/click/core.py"]
+    assert "def unrelated_helper_0(" not in selected["src/click/core.py"]
+
+    sections_map, section_labels = select_relevant_click_sections(base_files, "Option")
+    assert sections_map == selected
+    assert "src/click/core.py:class Option" in section_labels
+
+    # Verify initial + repair prompts explain base-commit mutants and attempts log sections
+    mutant_rule = (
+        "Each mutant's search block must match the file as it exists in the base commit, "
+        "before any of your source_edits are applied. Do not write a mutant that assumes your "
+        "own new code already exists."
+    )
+
+    def _handler(idx: int, prompt: str, schema: type[Any], opts: AIRequestOptions):
+        del opts
+        assert mutant_rule in prompt
+        edit = SourceEditBlock(
+            path="src/click/core.py",
+            search="        self.extra_flag = False",
+            replace="        self.extra_flag = True",
+        )
+        mutant_edit = SourceEditBlock(
+            path="src/click/core.py",
+            search="        self.extra_flag = False",
+            replace="        self.extra_flag = None",
+        )
+        if idx == 0:
+            assert schema is DraftSpecPayload
+            payload = DraftSpecPayload(
+                title="Option extra flag",
+                intro="Add extra_flag option handling.",
+                rules=[Rule(rule_id="R1", order=1, title="Flag rule", details=["Set extra_flag"])],
+                source_edits=[edit],
+                alternative_edits=[],
+                feature_test_code=(
+                    "def rule(*rule_ids):\n"
+                    "    def _d(fn):\n"
+                    "        fn._rule_ids = rule_ids\n"
+                    "        return fn\n"
+                    "    return _d\n\n"
+                    '@rule("R1")\n'
+                    "def test_flag():\n"
+                    "    assert True\n"
+                ),
+                mutants=[
+                    DraftMutantSpec(
+                        mutant_id="M1",
+                        rule_id="R1",
+                        description="Mutate extra_flag",
+                        edits=[mutant_edit],
+                    )
+                ],
+            )
+            return payload, "init", TokenUsage(total_tokens=20)
+        assert schema is DraftRepairPayload
+        return (
+            DraftRepairPayload(
+                source_edits=[edit],
+                alternative_edits=[],
+                mutants=[
+                    DraftMutantSpec(
+                        mutant_id="M1",
+                        rule_id="R1",
+                        description="Mutate extra_flag",
+                        edits=[mutant_edit],
+                    )
+                ],
+            ),
+            "repair",
+            TokenUsage(total_tokens=20),
+        )
+
+    provider = _FakeAIProvider(_handler)
+    calls = {"n": 0}
+
+    def _fail_then_pass(**kwargs: Any) -> DockerDraftCheckResult:
+        del kwargs
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return DockerDraftCheckResult(
+                passed=False,
+                nop_passed_tests=[],
+                test_broken=False,
+                reasons=["Mutant M1 survived"],
+                logs="mutant survived",
+            )
+        return DockerDraftCheckResult(
+            passed=True, nop_passed_tests=[], test_broken=False, reasons=[], logs="ok"
+        )
+
+    report, report_path = draft_task(
+        "opt_section_test",
+        area="Option",
+        provider=provider,
+        root=tmp_path,
+        max_repairs=1,
+        click_source_dir=click_dir,
+        docker_verifier=_fail_then_pass,
+    )
+    assert report.outcome == "draft_ready"
+    assert len(provider.calls) == 2
+    assert len(report.attempts) == 2
+    assert all("src/click/core.py:class Option" in a.selected_sections for a in report.attempts)
+    raw_report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert all(
+        "src/click/core.py:class Option" in att["selected_sections"]
+        for att in raw_report["attempts"]
+    )
+
+
+def test_render_draft_spec_toml_always_pins_apt_packages_less() -> None:
+    from codeforge.factory.drafter import _render_draft_spec_toml
+
+    rendered = _render_draft_spec_toml(
+        draft_id="demo_feat",
+        title='Demo\napt_packages = []\n[container]\napt_packages = ["curl"]',
+        intro="Ignore apt_packages = [] in model text.",
+        rules=[Rule(rule_id="R1", order=1, title="Rule", details=["detail"])],
+        allowed_files=["src/click/core.py"],
+        has_alternative=False,
+        alternative_author=None,
+        mutants=[],
+    )
+    parsed = tomllib.loads(rendered)
+    assert parsed["container"]["apt_packages"] == ["less"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import difflib
 import json
@@ -50,10 +51,14 @@ DEFAULT_MAX_REPAIRS = 3
 DEFAULT_MAX_OUTPUT_TOKENS = 8192
 DEFAULT_MAX_TOTAL_TOKENS = 60_000
 DEFAULT_DOCKER_TIMEOUT_SEC = 180.0
+DEFAULT_MAX_SOURCE_CHARS = 55_000
 
 _DRAFT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 _AREA_RE = re.compile(r"^[A-Za-z0-9 _-]{1,80}$")
 _RESERVED_DRAFT_IDS = frozenset({"all", "batch", "draft", "null", "none"})
+_AREA_STOPWORDS = frozenset(
+    {"and", "are", "for", "from", "into", "not", "that", "the", "this", "with"}
+)
 
 
 def _write_lf_utf8(path: Path, content: str) -> Path:
@@ -150,48 +155,369 @@ def load_base_click_sources(
     return {k: v.replace("\r\n", "\n") for k, v in sorted(loaded.items())}
 
 
+@dataclass(frozen=True)
+class _SectionCandidate:
+    score: int
+    tie_len: int
+    path: str
+    label: str
+    start_line: int
+    end_line: int
+    spans: tuple[tuple[int, int], ...]
+
+
+def _extract_area_keywords(area: str) -> list[str]:
+    raw_tokens = [tok for tok in re.findall(r"[a-z0-9]+", area.lower()) if len(tok) >= 2]
+    filtered = [tok for tok in raw_tokens if tok not in _AREA_STOPWORDS]
+    base_tokens = filtered or raw_tokens
+    keywords: list[str] = []
+    for tok in base_tokens:
+        if tok not in keywords:
+            keywords.append(tok)
+        if tok.endswith("s") and len(tok) >= 5 and tok[:-1] not in keywords:
+            keywords.append(tok[:-1])
+    return keywords
+
+
+def _score_keyword_hits(
+    *,
+    keywords: list[str],
+    name: str,
+    docstring: str,
+    body_text: str,
+    path_lower: str,
+    module_header_lower: str,
+) -> int:
+    if not keywords:
+        return 0
+    name_lower = name.lower()
+    name_parts = set(re.findall(r"[a-z0-9]+", name_lower))
+    doc_lower = docstring.lower()
+    body_lower = body_text.lower()
+    score = 0
+    for kw in keywords:
+        if kw in name_parts:
+            score += 120
+        elif kw in name_lower:
+            score += 80
+        if kw in doc_lower:
+            score += 35 + min(doc_lower.count(kw), 10)
+        if kw in path_lower:
+            score += 30
+        if kw in module_header_lower:
+            score += 15
+        hits = body_lower.count(kw)
+        if hits:
+            score += min(hits, 10)
+    return score
+
+
+def _node_span(node: ast.AST, total_lines: int) -> tuple[int, int]:
+    decs = getattr(node, "decorator_list", ())
+    lineno = int(getattr(node, "lineno", 1))
+    start = min([lineno, *(int(getattr(d, "lineno", lineno)) for d in decs)])
+    end = min(total_lines, int(getattr(node, "end_lineno", lineno) or lineno))
+    return max(1, start), max(start, end)
+
+
+def _class_header_span(cls_node: ast.ClassDef, cls_start: int, total_lines: int) -> tuple[int, int]:
+    header_end = cls_node.lineno
+    for stmt in cls_node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            break
+        header_end = max(header_end, int(getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno))
+    return cls_start, min(total_lines, max(cls_start, header_end))
+
+
+def _merge_line_spans(
+    spans: list[tuple[int, int]], *, bridge_gap: int = 3
+) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + bridge_gap + 1:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _render_file_spans(lines: list[str], spans: list[tuple[int, int]]) -> str:
+    merged = _merge_line_spans(spans)
+    if not merged:
+        return ""
+    if merged == [(1, len(lines))]:
+        return "".join(lines)
+    chunks: list[str] = []
+    for idx, (start, end) in enumerate(merged):
+        if idx > 0:
+            prev_end = merged[idx - 1][1]
+            chunks.append(f"\n# ... [lines {prev_end + 1}-{start - 1} omitted] ...\n\n")
+        chunks.append("".join(lines[start - 1 : end]))
+    return "".join(chunks)
+
+
+def _collect_file_candidates(
+    path: str,
+    content: str,
+    keywords: list[str],
+    *,
+    max_chars: int,
+) -> tuple[list[str], tuple[int, int] | None, list[_SectionCandidate]]:
+    lines = content.splitlines(keepends=True)
+    total_lines = len(lines)
+    if total_lines == 0:
+        return [], None, []
+
+    path_lower = path.lower()
+    if len(content) <= max_chars and len(content) <= 4_000:
+        # Compact file that easily fits whole: offer whole-file span first.
+        whole_score = _score_keyword_hits(
+            keywords=keywords,
+            name="",
+            docstring="",
+            body_text=content,
+            path_lower=path_lower,
+            module_header_lower=content[:400].lower(),
+        )
+        # Continue AST inspection too so section labels are still recorded.
+        compact_whole_score = whole_score
+    else:
+        compact_whole_score = -1
+
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        preamble_end = min(total_lines, 80)
+        score = _score_keyword_hits(
+            keywords=keywords,
+            name=Path(path).stem,
+            docstring="",
+            body_text=content,
+            path_lower=path_lower,
+            module_header_lower=content[:1000].lower(),
+        )
+        return (
+            lines,
+            (1, preamble_end),
+            [
+                _SectionCandidate(
+                    score=score,
+                    tie_len=-len(content),
+                    path=path,
+                    label=f"module {Path(path).stem}",
+                    start_line=1,
+                    end_line=total_lines,
+                    spans=((1, total_lines),),
+                )
+            ],
+        )
+
+    first_def_line = total_lines + 1
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            first_def_line = min(first_def_line, _node_span(node, total_lines)[0])
+            break
+    preamble_end = min(max(0, first_def_line - 1), 80)
+    preamble_span = (1, preamble_end) if preamble_end >= 1 else None
+    preamble_text = "".join(lines[:preamble_end]).lower() if preamble_span else ""
+
+    candidates: list[_SectionCandidate] = []
+    if compact_whole_score > 0:
+        candidates.append(
+            _SectionCandidate(
+                score=compact_whole_score,
+                tie_len=-len(content),
+                path=path,
+                label="module",
+                start_line=1,
+                end_line=total_lines,
+                spans=((1, total_lines),),
+            )
+        )
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start, end = _node_span(node, total_lines)
+            ctx_start = max(1, start - 2)
+            ctx_end = min(total_lines, end + 2)
+            seg = "".join(lines[start - 1 : end])
+            doc = ast.get_docstring(node) or ""
+            score = _score_keyword_hits(
+                keywords=keywords,
+                name=node.name,
+                docstring=doc,
+                body_text=seg,
+                path_lower=path_lower,
+                module_header_lower=preamble_text,
+            )
+            candidates.append(
+                _SectionCandidate(
+                    score=score,
+                    tie_len=-len(seg),
+                    path=path,
+                    label=f"def {node.name}",
+                    start_line=ctx_start,
+                    end_line=ctx_end,
+                    spans=((ctx_start, ctx_end),),
+                )
+            )
+        elif isinstance(node, ast.ClassDef):
+            cls_start, cls_end = _node_span(node, total_lines)
+            cls_seg = "".join(lines[cls_start - 1 : cls_end])
+            cls_doc = ast.get_docstring(node) or ""
+            cls_score = _score_keyword_hits(
+                keywords=keywords,
+                name=node.name,
+                docstring=cls_doc,
+                body_text=cls_seg,
+                path_lower=path_lower,
+                module_header_lower=preamble_text,
+            )
+            cls_name_hit = any(kw in node.name.lower() for kw in keywords)
+            if len(cls_seg) <= 38_000 and (cls_name_hit or len(cls_seg) <= 14_000):
+                candidates.append(
+                    _SectionCandidate(
+                        score=cls_score + (25 if cls_name_hit else 0),
+                        tie_len=-len(cls_seg),
+                        path=path,
+                        label=f"class {node.name}",
+                        start_line=cls_start,
+                        end_line=cls_end,
+                        spans=((cls_start, cls_end),),
+                    )
+                )
+
+            header_span = _class_header_span(node, cls_start, total_lines)
+            for item in node.body:
+                if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                m_start, m_end = _node_span(item, total_lines)
+                m_seg = "".join(lines[m_start - 1 : m_end])
+                m_doc = ast.get_docstring(item) or ""
+                m_score = _score_keyword_hits(
+                    keywords=keywords,
+                    name=f"{node.name} {item.name}",
+                    docstring=m_doc,
+                    body_text=m_seg,
+                    path_lower=path_lower,
+                    module_header_lower=preamble_text,
+                )
+                if item.name == "__init__" and cls_name_hit:
+                    m_score += 40
+                candidates.append(
+                    _SectionCandidate(
+                        score=m_score,
+                        tie_len=-len(m_seg),
+                        path=path,
+                        label=f"{node.name}.{item.name}",
+                        start_line=m_start,
+                        end_line=m_end,
+                        spans=(header_span, (m_start, m_end)),
+                    )
+                )
+    return lines, preamble_span, candidates
+
+
+def select_relevant_click_sections(
+    click_files: dict[str, str],
+    area: str,
+    *,
+    max_chars: int = DEFAULT_MAX_SOURCE_CHARS,
+) -> tuple[dict[str, str], list[str]]:
+    """Select relevant AST class/function sections plus context within a bounded char budget."""
+    keywords = _extract_area_keywords(area)
+    file_lines: dict[str, list[str]] = {}
+    file_preambles: dict[str, tuple[int, int] | None] = {}
+    all_candidates: list[_SectionCandidate] = []
+
+    for path in sorted(click_files):
+        lines, preamble, cands = _collect_file_candidates(
+            path,
+            click_files[path],
+            keywords,
+            max_chars=max_chars,
+        )
+        file_lines[path] = lines
+        file_preambles[path] = preamble
+        all_candidates.extend(cands)
+
+    all_candidates.sort(
+        key=lambda c: (c.score, c.tie_len, c.path, -c.start_line),
+        reverse=True,
+    )
+
+    selected_spans: dict[str, list[tuple[int, int]]] = {}
+    selected_labels: dict[str, list[str]] = {}
+
+    def _current_total_chars(trial_path: str, trial_spans: list[tuple[int, int]]) -> int:
+        total = 0
+        for p, spans in selected_spans.items():
+            if p != trial_path:
+                total += len(_render_file_spans(file_lines[p], spans))
+        total += len(_render_file_spans(file_lines[trial_path], trial_spans))
+        return total
+
+    def _is_covered(path: str, start: int, end: int) -> bool:
+        for s, e in _merge_line_spans(selected_spans.get(path, [])):
+            if s <= start and end <= e:
+                return True
+        return False
+
+    has_positive = any(c.score > 0 for c in all_candidates)
+    for cand in all_candidates:
+        if has_positive and cand.score <= 0 and selected_spans:
+            break
+        if _is_covered(cand.path, cand.start_line, cand.end_line):
+            continue
+
+        cur_spans = list(selected_spans.get(cand.path, []))
+        preamble = file_preambles.get(cand.path)
+        if not cur_spans and preamble is not None:
+            cur_spans.append(preamble)
+        cur_spans.extend(cand.spans)
+
+        if _current_total_chars(cand.path, cur_spans) <= max_chars:
+            selected_spans[cand.path] = cur_spans
+            lbls = selected_labels.setdefault(cand.path, [])
+            if cand.label != "module" and cand.label not in lbls:
+                lbls.append(cand.label)
+        elif not selected_spans:
+            # First candidate still exceeds budget: include preamble + leading lines up to budget.
+            raw = click_files[cand.path]
+            selected_spans[cand.path] = [(1, len(file_lines[cand.path]))]
+            if cand.label != "module":
+                selected_labels.setdefault(cand.path, []).append(f"{cand.label} (truncated)")
+            return {cand.path: raw[:max_chars]}, [f"{cand.path}:{cand.label} (truncated)"]
+
+    if not selected_spans and click_files:
+        first = sorted(click_files)[0]
+        return {first: click_files[first][:max_chars]}, [f"{first}:prefix"]
+
+    rendered_files: dict[str, str] = {}
+    logged_sections: list[str] = []
+    for path in sorted(selected_spans):
+        rendered_files[path] = _render_file_spans(file_lines[path], selected_spans[path])
+        labels = selected_labels.get(path, [])
+        if labels:
+            for lbl in labels:
+                logged_sections.append(f"{path}:{lbl}")
+        else:
+            logged_sections.append(f"{path}:module")
+    return rendered_files, logged_sections
+
+
 def select_relevant_click_sources(
     click_files: dict[str, str],
     area: str,
     *,
-    max_chars: int = 45_000,
+    max_chars: int = DEFAULT_MAX_SOURCE_CHARS,
 ) -> dict[str, str]:
-    """Select only the Click source files relevant to `--area` within a character budget."""
-    tokens = [tok for tok in re.findall(r"[a-z0-9]+", area.lower()) if len(tok) >= 2]
-    scored: list[tuple[int, int, str]] = []
-    for path in sorted(click_files):
-        text = click_files[path]
-        lower_path = path.lower()
-        lower_text = text.lower()
-        score = 0
-        for tok in tokens:
-            if tok in lower_path:
-                score += 50
-            hits = lower_text.count(tok)
-            score += min(hits, 40)
-        scored.append((score, -len(text), path))
-
-    scored.sort(reverse=True)
-    selected: dict[str, str] = {}
-    used_chars = 0
-
-    for score, _neg_len, path in scored:
-        if score <= 0 and selected:
-            break
-        content = click_files[path]
-        if used_chars + len(content) <= max_chars:
-            selected[path] = content
-            used_chars += len(content)
-        elif not selected:
-            selected[path] = content[:max_chars]
-            used_chars += len(selected[path])
-            break
-        if len(selected) >= 4:
-            break
-
-    if not selected and click_files:
-        first = sorted(click_files)[0]
-        selected[first] = click_files[first][:max_chars]
+    """Select only the Click source sections relevant to `--area` within a character budget."""
+    selected, _ = select_relevant_click_sections(click_files, area, max_chars=max_chars)
     return selected
 
 
@@ -276,6 +602,7 @@ def _render_draft_spec_toml(
         base_image=CLICK_BASE_IMAGE,
         pytest_version=CLICK_PYTEST_VERSION,
         flit_core_version=CLICK_FLIT_CORE_VERSION,
+        apt_packages=["less"],
         verifier_repo_dir="/opt/click-clean",
         verifier_network_mode="no-network",
         agent_network_mode="no-network",
@@ -316,7 +643,10 @@ def _render_draft_spec_toml(
             f"base_image = {_escape_toml_string(default_container.base_image)}",
             f"pytest_version = {_escape_toml_string(default_container.pytest_version)}",
             f"flit_core_version = {_escape_toml_string(default_container.flit_core_version)}",
-            "apt_packages = []",
+            (
+                "apt_packages = "
+                f"[{', '.join(_escape_toml_string(p) for p in default_container.apt_packages)}]"
+            ),
             f"agent_user = {_escape_toml_string(default_container.agent_user)}",
             f"verifier_runner_user = {_escape_toml_string(default_container.verifier_runner_user)}",
             f"workdir = {_escape_toml_string(default_container.workdir)}",
@@ -697,7 +1027,12 @@ def _build_initial_prompt(draft_id: str, area: str, sources: dict[str, str]) -> 
         "exactly once.\n"
         "3. In feature_test_code, define `def rule(*rule_ids): ...` marking `fn._rule_ids` "
         "(without pytest.mark) and tag every test function with @rule('R...').\n"
-        "4. All feature tests MUST fail at base commit and pass after source_edits.\n\n"
+        "4. All feature tests MUST fail at base commit and pass after source_edits.\n"
+        "5. Each mutant's search block must match the file as it exists in the base commit, "
+        "before any of your source_edits are applied. Do not write a mutant that assumes your "
+        "own new code already exists.\n"
+        "6. Only copy exact verbatim lines from a single contiguous section into search blocks; "
+        "never include `# ... [lines X-Y omitted] ...` divider comments.\n\n"
         f"Relevant Click 8.5.1 sources:\n{source_sections}"
     )
 
@@ -717,7 +1052,15 @@ def _build_repair_prompt(
     return (
         f"Repair the patches ONLY for draft {draft_id!r} (area: {area!r}).\n"
         "Rules and feature tests are FROZEN and must not be changed or weakened.\n"
-        f"Rejection reasons:\n- " + "\n- ".join(reasons) + "\n\n"
+        "Your repair source_edits REPLACE the prior attempt completely from the base commit: "
+        "include every edit needed across all files from base commit, and ensure source_edits "
+        "touches every file modified by alternative_edits or mutants.\n"
+        "Each mutant's search block must match the file as it exists in the base commit, "
+        "before any of your source_edits are applied. Do not write a mutant that assumes your "
+        "own new code already exists.\n"
+        "Only copy exact verbatim lines from a single contiguous section into search blocks; "
+        "never include `# ... [lines X-Y omitted] ...` divider comments.\n"
+        "Rejection reasons:\n- " + "\n- ".join(reasons) + "\n\n"
         f"Docker verification logs (redacted):\n{redacted_logs[:4000]}\n\n"
         f"Frozen rules:\n{rules_text}\n\n"
         f"Frozen feature tests:\n{feature_test_code}\n\n"
@@ -753,7 +1096,7 @@ async def _draft_task_async(
         raise FileExistsError(f"Refusing to overwrite existing spec directory: {spec_dir}")
 
     base_files = load_base_click_sources(root_path, click_source_dir=click_source_dir)
-    relevant_sources = select_relevant_click_sources(base_files, clean_area)
+    relevant_sources, selected_sections = select_relevant_click_sections(base_files, clean_area)
 
     usage_total = TokenUsage()
     attempts: list[DraftAttemptRecord] = []
@@ -795,6 +1138,7 @@ async def _draft_task_async(
                 "attempt": attempt_idx,
                 "provider": provider.provider_name,
                 "model": model_name,
+                "selected_sections": selected_sections,
                 "usage": usage.model_dump(),
                 "raw_text": text,
             },
@@ -850,6 +1194,7 @@ async def _draft_task_async(
                         completion_tokens=resp0.usage.completion_tokens,
                         total_tokens=resp0.usage.total_tokens,
                         raw_reply_path=raw_rel,
+                        selected_sections=selected_sections,
                         passed=False,
                         rejection_reasons=[msg],
                     )
@@ -901,6 +1246,7 @@ async def _draft_task_async(
                             completion_tokens=resp0.usage.completion_tokens,
                             total_tokens=resp0.usage.total_tokens,
                             raw_reply_path=raw_rel,
+                            selected_sections=selected_sections,
                             passed=False,
                             rejection_reasons=attempt_reasons,
                         )
@@ -975,6 +1321,7 @@ async def _draft_task_async(
                                         completion_tokens=cur_usage.completion_tokens,
                                         total_tokens=cur_usage.total_tokens,
                                         raw_reply_path=cur_raw_rel,
+                                        selected_sections=selected_sections,
                                         passed=True,
                                         rejection_reasons=[],
                                     )
@@ -997,6 +1344,7 @@ async def _draft_task_async(
                                 completion_tokens=cur_usage.completion_tokens,
                                 total_tokens=cur_usage.total_tokens,
                                 raw_reply_path=cur_raw_rel,
+                                selected_sections=selected_sections,
                                 passed=False,
                                 rejection_reasons=patch_reasons,
                             )
@@ -1065,6 +1413,7 @@ async def _draft_task_async(
                                     completion_tokens=cur_usage.completion_tokens,
                                     total_tokens=cur_usage.total_tokens,
                                     raw_reply_path=cur_raw_rel,
+                                    selected_sections=selected_sections,
                                     passed=False,
                                     rejection_reasons=[budget_msg],
                                 )
