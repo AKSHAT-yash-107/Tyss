@@ -2,7 +2,7 @@
 name = "codeforge/task5_multiple_count"
 version = "0.1.0"
 description = "Implement min_count and max_count validation for multiple=True options in pallets/click 8.5.1"
-status = "draft"
+status = "accepted"
 keywords = ["python", "click", "cli", "option", "multiple", "validation"]
 
 [metadata]
