@@ -1,0 +1,10 @@
+[
+  "tests/test_task5_multiple_count.py::test_inclusive_bounds_and_exact_error_messages",
+  "tests/test_task5_multiple_count.py::test_nargs_multi_tuple_counts_occurrences_not_elements",
+  "tests/test_task5_multiple_count.py::test_no_leakage_in_info_dict_help_or_show_default",
+  "tests/test_task5_multiple_count.py::test_opt_in_defaults_and_type_checks_before_range_checks",
+  "tests/test_task5_multiple_count.py::test_resilient_parsing_and_shell_completion_do_not_raise",
+  "tests/test_task5_multiple_count.py::test_unbounded_multiple_option_behavior_unchanged",
+  "tests/test_task5_multiple_count.py::test_validation_runs_after_type_conversion_and_before_callback",
+  "tests/test_task5_multiple_count.py::test_value_sources_and_absent_optional_handling"
+]

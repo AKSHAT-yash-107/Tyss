@@ -1,0 +1,41 @@
+version = "1.0"
+artifacts = ["/workspace"]
+
+[task]
+name = "codeforge/task5_multiple_count"
+version = "0.1.0"
+description = "Implement min_count and max_count validation for multiple=True options in pallets/click 8.5.1"
+keywords = ["python", "click", "cli", "option", "multiple", "validation"]
+
+[metadata]
+repo = "pallets/click"
+repo_url = "https://github.com/pallets/click"
+license = "BSD-3-Clause"
+base_version = "8.5.1"
+base_commit = "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1"
+feature = "task5_multiple_count"
+reference_patch_sha256 = "6e369089e1624d5043449aa28124df6234f42d33fbc9af34a40d6f7d2590f214"
+
+[agent]
+timeout_sec = 600.0
+user = "agent"
+network_mode = "no-network"
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+workdir = "/workspace"
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 600.0
+environment_mode = "separate"
+
+[verifier.environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+network_mode = "no-network"
