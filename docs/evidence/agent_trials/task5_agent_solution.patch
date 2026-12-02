@@ -1,0 +1,109 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index e4b6b57..bf93a25 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -2342,6 +2342,8 @@ class Parameter(ABC):
+         callback: t.Callable[[Context, Parameter, t.Any], t.Any] | None = None,
+         nargs: int | None = None,
+         multiple: bool = False,
++        min_count: int | None = None,
++        max_count: int | None = None,
+         metavar: str | None = None,
+         expose_value: bool = True,
+         is_eager: bool = False,
+@@ -2370,6 +2372,32 @@ class Parameter(ABC):
+         self.callback = callback
+         self.nargs = nargs
+         self.multiple = multiple
++        self.min_count = min_count
++        self.max_count = max_count
++
++        if min_count is not None:
++            if isinstance(min_count, bool) or not isinstance(min_count, int):
++                raise TypeError("'min_count' must be an integer.")
++            if not multiple:
++                raise TypeError("'min_count' requires multiple=True.")
++
++        if max_count is not None:
++            if isinstance(max_count, bool) or not isinstance(max_count, int):
++                raise TypeError("'max_count' must be an integer.")
++            if not multiple:
++                raise TypeError("'max_count' requires multiple=True.")
++
++        if min_count is not None:
++            if min_count < 0:
++                raise ValueError("'min_count' cannot be negative.")
++
++        if max_count is not None:
++            if max_count < 0:
++                raise ValueError("'max_count' cannot be negative.")
++
++        if min_count is not None and max_count is not None:
++            if min_count > max_count:
++                raise ValueError("'min_count' cannot be greater than 'max_count'.")
+         self.expose_value = expose_value
+         self.default = default
+         # Whether the user passed ``default`` explicitly to the constructor. Captured
+@@ -2619,6 +2647,12 @@ class Parameter(ABC):
+ 
+         return convert(value)
+ 
++    def validate_count(self, ctx: Context, value: t.Any) -> None:
++        """
++        :meta private:
++        """
++        pass
++
+     def value_is_missing(self, value: t.Any) -> bool:
+         """A value is considered missing if:
+ 
+@@ -2661,6 +2695,8 @@ class Parameter(ABC):
+         else:
+             value = self.type_cast_value(ctx, value)
+ 
++        self.validate_count(ctx, value)
++
+         if self.required and self.value_is_missing(value):
+             raise MissingParameter(ctx=ctx, param=self)
+ 
+@@ -3695,6 +3731,40 @@ class Option(Parameter):
+         return super().process_value(ctx, value)
+ 
+ 
++    def validate_count(self, ctx: Context, value: t.Any) -> None:
++        if self.multiple and (self.min_count is not None or self.max_count is not None):
++            source = ctx.get_parameter_source(self.name)
++            should_check = True
++            if source is None:
++                should_check = False
++            elif source == ParameterSource.DEFAULT:
++                if self.default is UNSET or self.default is None:
++                    should_check = False
++                elif self.default in ((), []) and self.required:
++                    should_check = False
++            elif source == ParameterSource.DEFAULT_MAP:
++                if ctx.lookup_default(self.name) is None:
++                    should_check = False
++
++            if should_check:
++                count = len(value)
++                if self.min_count is not None and count < self.min_count:
++                    raise BadParameter(
++                        _("Requires at least {min_count} occurrence(s), got {count}.").format(
++                            min_count=self.min_count, count=count
++                        ),
++                        ctx=ctx,
++                        param=self,
++                    )
++                if self.max_count is not None and count > self.max_count:
++                    raise BadParameter(
++                        _("Allows at most {max_count} occurrence(s), got {count}.").format(
++                            max_count=self.max_count, count=count
++                        ),
++                        ctx=ctx,
++                        param=self,
++                    )
++
+ class Argument(Parameter):
+     """Arguments are positional parameters to a command.  They generally
+     provide fewer features than options but can have infinite ``nargs``
