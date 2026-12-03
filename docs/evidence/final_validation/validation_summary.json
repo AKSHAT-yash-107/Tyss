@@ -1,0 +1,80 @@
+{
+  "specs_dir": "<REPO_ROOT>\\specs",
+  "output_dir": "<REPO_ROOT>\\data\\validations\\final_run1",
+  "timestamp_utc": "20261203T151835Z",
+  "tool_versions": {
+    "codeforge": "0.1.0",
+    "python": "3.13.7",
+    "git": "git version 2.42.0.windows.2",
+    "pytest": "pytest 9.2.0",
+    "docker_client": "29.0.1",
+    "docker_server": "29.0.1",
+    "uv": "uv 0.13.10 (e3e7c1eac 2026-11-24 x86_64-pc-windows-msvc)",
+    "harbor": "0.25.0"
+  },
+  "total_duration_seconds": 2629.5429235999472,
+  "overall_status": "passed",
+  "passed_tasks": [
+    "duration",
+    "file_secrets",
+    "option_conflicts",
+    "task4_option_alias",
+    "task5_multiple_count"
+  ],
+  "failed_tasks": [],
+  "errored_tasks": [],
+  "skipped_drafts": [],
+  "error": null,
+  "tasks": [
+    {
+      "task": "duration",
+      "task_name": "codeforge/duration",
+      "status": "passed",
+      "failed_gates": [],
+      "errored_gates": [],
+      "report_path": "<REPO_ROOT>\\data\\validations\\final_run1\\tasks\\duration\\validation_report.json",
+      "error": null,
+      "duration_seconds": 643.4219075000146
+    },
+    {
+      "task": "file_secrets",
+      "task_name": "codeforge/file_secrets",
+      "status": "passed",
+      "failed_gates": [],
+      "errored_gates": [],
+      "report_path": "<REPO_ROOT>\\data\\validations\\final_run1\\tasks\\file_secrets\\validation_report.json",
+      "error": null,
+      "duration_seconds": 627.9966830000049
+    },
+    {
+      "task": "option_conflicts",
+      "task_name": "codeforge/option_conflicts",
+      "status": "passed",
+      "failed_gates": [],
+      "errored_gates": [],
+      "report_path": "<REPO_ROOT>\\data\\validations\\final_run1\\tasks\\option_conflicts\\validation_report.json",
+      "error": null,
+      "duration_seconds": 526.8177223999519
+    },
+    {
+      "task": "task4_option_alias",
+      "task_name": "codeforge/task4_option_alias",
+      "status": "passed",
+      "failed_gates": [],
+      "errored_gates": [],
+      "report_path": "<REPO_ROOT>\\data\\validations\\final_run1\\tasks\\task4_option_alias\\validation_report.json",
+      "error": null,
+      "duration_seconds": 422.2348048000131
+    },
+    {
+      "task": "task5_multiple_count",
+      "task_name": "codeforge/task5_multiple_count",
+      "status": "passed",
+      "failed_gates": [],
+      "errored_gates": [],
+      "report_path": "<REPO_ROOT>\\data\\validations\\final_run1\\tasks\\task5_multiple_count\\validation_report.json",
+      "error": null,
+      "duration_seconds": 405.1794021000387
+    }
+  ]
+}
