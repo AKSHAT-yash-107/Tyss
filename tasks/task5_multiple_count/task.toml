@@ -17,7 +17,7 @@ feature = "task5_multiple_count"
 reference_patch_sha256 = "6e369089e1624d5043449aa28124df6234f42d33fbc9af34a40d6f7d2590f214"
 
 [agent]
-timeout_sec = 600.0
+timeout_sec = 1800.0
 user = "agent"
 network_mode = "no-network"
 

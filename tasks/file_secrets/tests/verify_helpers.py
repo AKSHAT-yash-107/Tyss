@@ -389,101 +389,117 @@ def cmd_export_test_lists(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_reward_value(value: float) -> str:
+    if value <= 0.0:
+        return "0.0"
+    if value >= 1.0:
+        return "1.0"
+    formatted = f"{value:.6f}".rstrip("0").rstrip(".")
+    return formatted if formatted else "0.0"
+
+
+def _write_reward_file(reward_file: str | None, value: float) -> str:
+    text = _format_reward_value(value)
+    if reward_file:
+        Path(reward_file).write_text(text + "\n", encoding="utf-8")
+    return text
+
+
 def cmd_verify_report(args: argparse.Namespace) -> int:
+    reward_file = getattr(args, "reward_file", None)
+
+    def _fail(message: str) -> int:
+        _write_reward_file(reward_file, 0.0)
+        print(message, file=sys.stderr)
+        return 1
+
     actual_junit_path = Path(args.actual_junit)
     if not actual_junit_path.is_file():
         if args.pytest_exit_code == 0:
-            print(
-                "EARLY_EXIT: Missing JUnit XML report despite pytest exit code 0",
-                file=sys.stderr,
-            )
-        else:
-            print(
-                f"VERIFY_FAIL[NO_REPORT]: Missing JUnit XML report (rc={args.pytest_exit_code})",
-                file=sys.stderr,
-            )
-        return 1
+            return _fail("EARLY_EXIT: Missing JUnit XML report despite pytest exit code 0")
+        return _fail(
+            f"VERIFY_FAIL[NO_REPORT]: Missing JUnit XML report (rc={args.pytest_exit_code})"
+        )
 
     expected_feature = {
         (item[0], item[1])
         for item in json.loads(Path(args.expected_feature).read_text(encoding="utf-8"))
     }
+    if not expected_feature:
+        return _fail("VERIFY_FAIL[NO_FEATURE_TESTS]: Expected feature test set is empty")
+
     try:
         actual_cases, actual_failed, actual_skipped, actual_total = _parse_junit_cases(
             actual_junit_path
         )
     except ET.ParseError as exc:
-        print(f"INVALID_REPORT: Failed to parse JUnit XML ({exc})", file=sys.stderr)
-        return 1
-
-    if actual_failed:
-        print(
-            f"VERIFY_FAIL[TEST_FAILURE]: Failing tests found: {sorted(actual_failed)[:5]}",
-            file=sys.stderr,
-        )
-        return 1
-
-    if args.pytest_exit_code != 0:
-        print(
-            f"VERIFY_FAIL[PYTEST_EXIT]: pytest failed with exit code {args.pytest_exit_code}",
-            file=sys.stderr,
-        )
-        return 1
+        return _fail(f"INVALID_REPORT: Failed to parse JUnit XML ({exc})")
 
     baseline_cases, baseline_failed, baseline_skipped, baseline_total = _parse_junit_cases(
         Path(args.baseline_junit)
     )
     if baseline_failed:
-        print("VERIFY_FAIL[BASELINE_INVALID]: Baseline junit fixture has failures", file=sys.stderr)
-        return 1
+        return _fail("VERIFY_FAIL[BASELINE_INVALID]: Baseline junit fixture has failures")
 
     actual_set = set(actual_cases)
     missing_feature = expected_feature - actual_set
     if missing_feature:
-        print(
-            f"VERIFY_FAIL[MISSING_FEATURE]: Missing feature tests: {sorted(missing_feature)[:5]}",
-            file=sys.stderr,
+        return _fail(
+            f"VERIFY_FAIL[MISSING_FEATURE]: Missing feature tests: {sorted(missing_feature)[:5]}"
         )
-        return 1
 
     skipped_feature = expected_feature & actual_skipped
     if skipped_feature:
-        print(
+        return _fail(
             "VERIFY_FAIL[SKIPPED_FEATURE]: Feature tests unexpectedly skipped: "
-            f"{sorted(skipped_feature)[:5]}",
-            file=sys.stderr,
+            f"{sorted(skipped_feature)[:5]}"
         )
-        return 1
 
     baseline_set = set(baseline_cases)
     missing_baseline = baseline_set - actual_set
     if missing_baseline:
-        print(
-            "VERIFY_FAIL[MISSING_BASELINE]: Missing baseline tests: "
-            f"{sorted(missing_baseline)[:5]}",
-            file=sys.stderr,
+        return _fail(
+            f"VERIFY_FAIL[MISSING_BASELINE]: Missing baseline tests: {sorted(missing_baseline)[:5]}"
         )
-        return 1
 
     extra_skips = actual_skipped - baseline_skipped
     if extra_skips:
-        print(
+        return _fail(
             "VERIFY_FAIL[EXTRA_SKIPS]: Unexpectedly skipped baseline tests: "
-            f"{sorted(extra_skips)[:5]}",
-            file=sys.stderr,
+            f"{sorted(extra_skips)[:5]}"
         )
-        return 1
 
     expected_min_total = baseline_total + len(expected_feature)
     if actual_total < expected_min_total:
-        print(
-            f"VERIFY_FAIL[INCOMPLETE_EXECUTION]: {actual_total} < {expected_min_total}",
-            file=sys.stderr,
-        )
-        return 1
+        return _fail(f"VERIFY_FAIL[INCOMPLETE_EXECUTION]: {actual_total} < {expected_min_total}")
 
-    print(f"VERIFY_PASS: total={actual_total} feature={len(expected_feature)}")
-    return 0
+    baseline_failed_actual = actual_failed - expected_feature
+    if baseline_failed_actual:
+        return _fail(
+            "VERIFY_FAIL[TEST_FAILURE]: Baseline regression tests failed: "
+            f"{sorted(baseline_failed_actual)[:5]}"
+        )
+
+    feature_failed = actual_failed & expected_feature
+    if args.pytest_exit_code != 0 and not feature_failed:
+        return _fail(
+            f"VERIFY_FAIL[PYTEST_EXIT]: pytest failed with exit code {args.pytest_exit_code}"
+        )
+
+    total_feature = len(expected_feature)
+    passed_feature = total_feature - len(feature_failed)
+    if not feature_failed:
+        _write_reward_file(reward_file, 1.0)
+        print(f"VERIFY_PASS: total={actual_total} feature={total_feature}")
+        return 0
+
+    reward_text = _write_reward_file(reward_file, passed_feature / total_feature)
+    print(
+        f"VERIFY_FAIL[TEST_FAILURE]: Failing tests found ({passed_feature}/{total_feature} "
+        f"passed, reward={reward_text}): {sorted(feature_failed)[:5]}",
+        file=sys.stderr,
+    )
+    return 1
 
 
 def main() -> int:
@@ -507,6 +523,7 @@ def main() -> int:
     p_ver.add_argument("--baseline-junit", required=True)
     p_ver.add_argument("--expected-feature", required=True)
     p_ver.add_argument("--actual-junit", required=True)
+    p_ver.add_argument("--reward-file", default=None)
 
     p_exp = sub.add_parser("export-test-lists")
     p_exp.add_argument("--repo", required=True)

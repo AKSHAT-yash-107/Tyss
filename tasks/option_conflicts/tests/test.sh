@@ -5,7 +5,7 @@ REWARD_FILE="/logs/verifier/reward.txt"
 mkdir -p /logs/verifier
 chown root:root /logs/verifier
 chmod 755 /logs/verifier
-echo "0" > "$REWARD_FILE"
+echo "0.0" > "$REWARD_FILE"
 
 TMP_RUN="$(mktemp -d)"
 TMP_INDEX="$TMP_RUN/git-index"
@@ -40,7 +40,7 @@ if ! su -s /bin/sh verifier -c "cd /opt/click-clean \
     --cache-dir '$PYTEST_FEATURE_CACHE_DIR' \
     --output '$EXPECTED_FEATURE_FILE'"; then
     rm -f /opt/click-clean/tests/test_option_conflicts.py
-    echo "0" > "$REWARD_FILE"
+    echo "0.0" > "$REWARD_FILE"
     exit 0
 fi
 rm -f /opt/click-clean/tests/test_option_conflicts.py
@@ -50,7 +50,7 @@ if ! python /tests/verify_helpers.py apply-src \
     --clean-repo /opt/click-clean \
     --base-commit cf19179e8e2fd54c601378cec9e0d21bb12b6fb1 \
     --temp-index "$TMP_INDEX"; then
-    echo "0" > "$REWARD_FILE"
+    echo "0.0" > "$REWARD_FILE"
     exit 0
 fi
 
@@ -74,12 +74,9 @@ if [ -f "$PYTEST_REPORT_DIR/junit.xml" ] && [ ! -L "$PYTEST_REPORT_DIR/junit.xml
     chmod 644 /logs/verifier/junit.xml
 fi
 
-if python /tests/verify_helpers.py verify-report \
+python /tests/verify_helpers.py verify-report \
     --pytest-exit-code "$PYTEST_EC" \
     --baseline-junit /opt/baseline-junit.xml \
     --expected-feature "$EXPECTED_FEATURE_FILE" \
-    --actual-junit "$PYTEST_REPORT_DIR/junit.xml"; then
-    echo "1" > "$REWARD_FILE"
-else
-    echo "0" > "$REWARD_FILE"
-fi
+    --actual-junit "$PYTEST_REPORT_DIR/junit.xml" \
+    --reward-file "$REWARD_FILE" || true

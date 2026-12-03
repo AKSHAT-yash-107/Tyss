@@ -598,7 +598,11 @@ def _execute_all_gates(
         )
         if m_eval["status"] == "error" or m_reward_run.status == "error":
             m_status = "error"
-        elif m_eval["status"] == "passed" and m_reward_run.reward == 0.0:
+        elif (
+            m_eval["status"] == "passed"
+            and m_reward_run.reward is not None
+            and 0.0 <= m_reward_run.reward < 1.0
+        ):
             m_status = "passed"
         else:
             m_status = "failed"

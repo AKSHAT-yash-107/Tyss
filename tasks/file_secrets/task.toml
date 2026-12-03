@@ -17,7 +17,7 @@ feature = "file_secrets"
 reference_patch_sha256 = "3b380d5295d990f5c3365b41f75824053d619e58eb4cff11aa85795e6e68230e"
 
 [agent]
-timeout_sec = 600.0
+timeout_sec = 1800.0
 user = "agent"
 network_mode = "no-network"
 

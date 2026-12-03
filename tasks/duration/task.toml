@@ -17,7 +17,7 @@ feature = "duration"
 reference_patch_sha256 = "08ceb2c63da536e8edfe4c172ab48198dc3376ca6e1bb02f15472bf3be1730a4"
 
 [agent]
-timeout_sec = 600.0
+timeout_sec = 1800.0
 user = "agent"
 network_mode = "no-network"
 

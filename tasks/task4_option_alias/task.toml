@@ -17,7 +17,7 @@ feature = "task4_option_alias"
 reference_patch_sha256 = "39a1f71b9f95244385f9d68bd8e9ad7b43fb0c75ed1e75592f943f1ccf7b5093"
 
 [agent]
-timeout_sec = 600.0
+timeout_sec = 1800.0
 user = "agent"
 network_mode = "no-network"
 

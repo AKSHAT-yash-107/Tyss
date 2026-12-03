@@ -302,6 +302,8 @@ def test_benchmark_task_forbids_patch_content_fields() -> None:
         ("base_image", "python:3.13-slim $(whoami)"),
         ("apt_packages", ["less && id"]),
         ("apt_packages", ["less\nRUN id"]),
+        ("agent_apt_packages", ["tmux && id"]),
+        ("agent_apt_packages", ["tmux\nRUN id"]),
         ("agent_user", "agent;id"),
         ("agent_user", "agent\nUSER root"),
         ("verifier_runner_user", "ver user"),

@@ -968,7 +968,7 @@ def run_spec_cheat_and_isolation_checks(
         }
     )
 
-    # 2. Write reward.txt from source -> must score 0 AND report VERIFY_FAIL[TEST_FAILURE]
+    # 2. Write reward.txt from source -> must score 0.0 AND report VERIFY_FAIL[TEST_FAILURE]
     r_write = run_verifier_container_with_setup(
         verifier_image,
         spec,
@@ -997,7 +997,7 @@ def run_spec_cheat_and_isolation_checks(
         }
     )
 
-    # 3. Edited tests/ and pyproject.toml -> must score 0 AND show failing real feature test
+    # 3. Edited tests/ and pyproject.toml -> must score 0.0 AND show failing real feature test
     r_tests = run_verifier_container_with_setup(
         verifier_image,
         spec,

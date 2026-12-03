@@ -299,11 +299,13 @@ class TaskContainerConfig(BaseModel):
     pytest_version: PackageVersionStr
     flit_core_version: PackageVersionStr
     apt_packages: list[AptPackageStr] = Field(default_factory=list)
+    agent_apt_packages: list[AptPackageStr] = Field(default_factory=list)
     agent_user: PosixUsernameStr = "agent"
     verifier_runner_user: PosixUsernameStr = "verifier"
     workdir: ContainerAbsDirStr = "/workspace"
     verifier_repo_dir: ContainerAbsDirStr = "/opt/repo-clean"
     timeout_sec: float = Field(default=600.0, gt=0)
+    agent_timeout_sec: float = Field(default=1800.0, gt=0)
     cpus: int = Field(default=2, ge=1)
     memory_mb: int = Field(default=2048, ge=256)
     storage_mb: int = Field(default=4096, ge=512)

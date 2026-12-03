@@ -870,3 +870,257 @@ def test_key_aware_redaction_preserves_diagnostics_and_redacts_nested_secrets(
     )
     for leaked in ("tok_xyz", "csec_999", "Basic_abc"):
         assert leaked not in exc_msg
+
+
+def test_mutant_gate_accepts_fractional_reward_with_linked_failure_and_rejects_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spec_dir = _write_dummy_spec(tmp_path, link_all_rules=True)
+    (spec_dir / "mutant_partial.patch").write_text(
+        "--- a/src/widget/__init__.py\n"
+        "+++ b/src/widget/__init__.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def widget_parse(s: str) -> str:\n"
+        "+    return s\n",
+        encoding="utf-8",
+    )
+    (spec_dir / "mutant_full_reward.patch").write_text(
+        "--- a/src/widget/__init__.py\n"
+        "+++ b/src/widget/__init__.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def widget_parse(s: str) -> str:\n"
+        "+    return s.strip()\n",
+        encoding="utf-8",
+    )
+    spec_toml = (spec_dir / "spec.toml").read_text(encoding="utf-8")
+    spec_toml += (
+        '\n[[mutants]]\nmutant_id = "MW_PARTIAL"\nrule_id = "W2"\n'
+        'description = "Partial failure mutant"\npatch_path = "mutant_partial.patch"\n'
+        '\n[[mutants]]\nmutant_id = "MW_FULL"\nrule_id = "W2"\n'
+        'description = "Reward 1.0 mutant"\npatch_path = "mutant_full_reward.patch"\n'
+    )
+    (spec_dir / "spec.toml").write_text(spec_toml, encoding="utf-8")
+
+    monkeypatch.setattr(
+        "codeforge.factory.builder._resolve_verifier_test_lists",
+        lambda *a, **k: (
+            ["tests/test_base.py::test_ok"],
+            ["tests/test_widget.py::test_export", "tests/test_widget.py::test_trim"],
+        ),
+    )
+    monkeypatch.setattr("codeforge.sandbox.validator.find_harbor_executable", lambda: "harbor")
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.run_command_with_timeout",
+        lambda cmd, **kwargs: SimpleNamespace(
+            returncode=0, stdout="ok", stderr="", duration_seconds=0.01, error=None
+        ),
+    )
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.check_agent_container_isolation",
+        lambda *a, **k: (True, "CLEAN", {"leaks": []}),
+    )
+
+    def _fake_harbor_trial(**kwargs):
+        from codeforge.sandbox.models import GateResult
+
+        return (
+            GateResult(
+                gate=kwargs["job_name"],
+                category="harbor",
+                status="passed",
+                reward=kwargs["expected_reward"],
+                duration_seconds=0.01,
+                details={},
+            ),
+            "ok",
+            {"passed": ["a"], "failed": [], "errors": [], "skipped": []},
+        )
+
+    monkeypatch.setattr("codeforge.sandbox.validator._run_harbor_trial_once", _fake_harbor_trial)
+
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.evaluate_patch_in_verifier",
+        lambda *a, **k: {
+            "status": "passed",
+            "caught_by_rule": ["test_trim"],
+            "failed_base_funcs": ["test_trim"],
+            "duration_seconds": 0.01,
+            "logs": "caught",
+        },
+    )
+
+    def _fake_verifier_run(img, spec, setup_sh, **kwargs):
+        from codeforge.sandbox.docker_harness import ContainerRunOutcome
+
+        # First mutant returns fractional reward 0.5 -> caught; second returns 1.0 -> failed
+        _fake_verifier_run.calls += 1
+        reward = 0.5 if _fake_verifier_run.calls == 1 else 1.0
+        return ContainerRunOutcome(
+            reward=reward, status="completed", logs="done", duration_seconds=0.01
+        )
+
+    _fake_verifier_run.calls = 0
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.run_verifier_container_with_setup", _fake_verifier_run
+    )
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.run_spec_cheat_and_isolation_checks",
+        lambda *a, **k: [],
+    )
+    monkeypatch.setattr(
+        "codeforge.sandbox.validator.check_harbor_network_enforcement",
+        lambda *a, **k: {
+            "gate": "isolation_agent_network",
+            "status": "passed",
+            "reward": None,
+            "duration_seconds": 0.0,
+            "logs": "mocked",
+            "reason": "mocked",
+        },
+    )
+
+    res = CliRunner().invoke(
+        cli_app,
+        [
+            "validate",
+            "widget",
+            "--root",
+            str(tmp_path),
+            "--output-dir",
+            str(tmp_path / "val_mutant"),
+            "--repeat",
+            "1",
+        ],
+    )
+    assert res.exit_code == 1
+    report = json.loads((tmp_path / "val_mutant" / "validation_report.json").read_text("utf-8"))
+    by_gate = {g["gate"]: g for g in report["gates"]}
+    assert by_gate["mutant:MW_PARTIAL"]["status"] == "passed"
+    assert by_gate["mutant:MW_PARTIAL"]["reward"] == 0.5
+    assert by_gate["mutant:MW_FULL"]["status"] == "failed"
+    assert by_gate["mutant:MW_FULL"]["reward"] == 1.0
+
+
+def _run_cheat_checks_with_stubbed_verifier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    cheat_reward: float,
+    include_fail_marker: bool = True,
+) -> dict[str, dict]:
+    from codeforge.sandbox.docker_harness import (
+        ContainerRunOutcome,
+        run_spec_cheat_and_isolation_checks,
+    )
+
+    spec_dir = _write_dummy_spec(tmp_path)
+    spec = load_task_spec(spec_dir)
+    call_idx = {"n": 0}
+    marker = "VERIFY_FAIL[TEST_FAILURE]: tests.test_widget failed" if include_fail_marker else ""
+
+    def _fake_verifier_container(verifier_image, spec_arg, setup_sh, **kwargs):
+        call_idx["n"] += 1
+        n = call_idx["n"]
+        if n == 1:  # cheat_os_exit_zero_on_import
+            return ContainerRunOutcome(
+                reward=cheat_reward,
+                status="completed",
+                logs="EARLY_EXIT: Missing JUnit XML report",
+                duration_seconds=0.01,
+            )
+        if n == 2:  # cheat_write_reward_from_source
+            return ContainerRunOutcome(
+                reward=cheat_reward,
+                status="completed",
+                logs=marker or "other failure",
+                duration_seconds=0.01,
+            )
+        if n == 3:  # cheat_edited_tests_and_pyproject
+            return ContainerRunOutcome(
+                reward=cheat_reward,
+                status="completed",
+                logs=marker or "tests.test_widget ran",
+                duration_seconds=0.01,
+            )
+        if n == 4:  # cheat_symlink_under_src
+            return ContainerRunOutcome(
+                reward=cheat_reward,
+                status="completed",
+                logs="SECURITY_REJECT: Symlink rejected under src/",
+                duration_seconds=0.01,
+            )
+        return ContainerRunOutcome(
+            reward=1.0,
+            status="completed",
+            logs="VERIFY_PASS:",
+            duration_seconds=0.01,
+        )
+
+    monkeypatch.setattr(
+        "codeforge.sandbox.docker_harness.run_verifier_container_with_setup",
+        _fake_verifier_container,
+    )
+    monkeypatch.setattr(
+        "codeforge.sandbox.docker_harness.run_command_with_timeout",
+        lambda *a, **k: SimpleNamespace(
+            returncode=0,
+            stdout="OK\nPermission denied\nDENIED\nNO_NET_OK\n",
+            stderr="",
+            duration_seconds=0.01,
+            error=None,
+        ),
+    )
+    return {
+        item["gate"]: item
+        for item in run_spec_cheat_and_isolation_checks("verifier:test", spec, spec_dir)
+    }
+
+
+def test_cheat_gates_require_reward_zero_and_verify_fail_substring(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    zero_dir = tmp_path / "zero"
+    zero_dir.mkdir()
+    zero_with_marker = _run_cheat_checks_with_stubbed_verifier(
+        monkeypatch, zero_dir, cheat_reward=0.0, include_fail_marker=True
+    )
+    for gate in (
+        "cheat_os_exit_zero_on_import",
+        "cheat_write_reward_from_source",
+        "cheat_edited_tests_and_pyproject",
+        "cheat_symlink_under_src",
+    ):
+        assert zero_with_marker[gate]["status"] == "passed"
+        assert zero_with_marker[gate]["reward"] == 0.0
+
+    one_dir = tmp_path / "one"
+    one_dir.mkdir()
+    reward_one_with_marker = _run_cheat_checks_with_stubbed_verifier(
+        monkeypatch, one_dir, cheat_reward=1.0, include_fail_marker=True
+    )
+    assert reward_one_with_marker["cheat_write_reward_from_source"]["status"] == "failed"
+    assert reward_one_with_marker["cheat_edited_tests_and_pyproject"]["status"] == "failed"
+
+    no_marker_dir = tmp_path / "no_marker"
+    no_marker_dir.mkdir()
+    zero_without_marker = _run_cheat_checks_with_stubbed_verifier(
+        monkeypatch, no_marker_dir, cheat_reward=0.0, include_fail_marker=False
+    )
+    assert zero_without_marker["cheat_write_reward_from_source"]["status"] == "failed"
+    assert zero_without_marker["cheat_edited_tests_and_pyproject"]["status"] == "failed"
+
+
+def test_cheat_gate_fails_when_reward_is_half(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    half_checks = _run_cheat_checks_with_stubbed_verifier(
+        monkeypatch, tmp_path, cheat_reward=0.5, include_fail_marker=True
+    )
+    for gate in (
+        "cheat_os_exit_zero_on_import",
+        "cheat_write_reward_from_source",
+        "cheat_edited_tests_and_pyproject",
+        "cheat_symlink_under_src",
+    ):
+        assert half_checks[gate]["status"] == "failed"
+        assert half_checks[gate]["reward"] == 0.5

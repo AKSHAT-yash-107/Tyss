@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -201,7 +202,10 @@ def test_build_fails_when_rule_has_no_linked_test(tmp_path: Path) -> None:
         build_task(spec_dir, tmp_path / "tasks" / "widget")
 
 
+@pytest.mark.integration
 def test_rebuild_twice_is_byte_identical(tmp_path: Path) -> None:
+    if os.environ.get("CODEFORGE_RUN_DOCKER_INTEGRATION") != "1":
+        pytest.skip("Docker verifier integration tests require CODEFORGE_RUN_DOCKER_INTEGRATION=1.")
     out_a = tmp_path / "run_a" / "duration"
     out_b = tmp_path / "run_b" / "duration"
     spec_dir = PROJECT_ROOT / "specs" / "duration"
@@ -215,7 +219,10 @@ def test_rebuild_twice_is_byte_identical(tmp_path: Path) -> None:
     assert tree_a == tree_b
 
 
+@pytest.mark.integration
 def test_duration_spec_validation_instruction_parity_and_isolation(tmp_path: Path) -> None:
+    if os.environ.get("CODEFORGE_RUN_DOCKER_INTEGRATION") != "1":
+        pytest.skip("Docker verifier integration tests require CODEFORGE_RUN_DOCKER_INTEGRATION=1.")
     spec_dir = PROJECT_ROOT / "specs" / "duration"
     spec = load_task_spec(spec_dir)
     _, validation = validate_task_spec(spec_dir)
@@ -529,3 +536,391 @@ def test_task_toml_and_solve_sh_escape_adversarial_quotes_newlines_and_sections(
     )
     solve_sh = _render_solve_sh("/workspace", patch_with_marker)
     assert "__CODEFORGE_REFERENCE_PATCH___END" in solve_sh
+
+
+def _write_junit_xml(
+    path,
+    cases: list[tuple[str, str, str]],
+) -> None:
+    """Write minimal JUnit XML with (classname, name, outcome) triples."""
+    import xml.etree.ElementTree as ET
+
+    suite = ET.Element(
+        "testsuite",
+        attrib={
+            "name": "pytest",
+            "tests": str(len(cases)),
+            "failures": str(sum(1 for _, _, o in cases if o == "fail")),
+            "errors": str(sum(1 for _, _, o in cases if o == "error")),
+            "skipped": str(sum(1 for _, _, o in cases if o == "skip")),
+        },
+    )
+    for classname, name, outcome in cases:
+        tc = ET.SubElement(suite, "testcase", attrib={"classname": classname, "name": name})
+        if outcome == "fail":
+            ET.SubElement(tc, "failure", attrib={"message": "failed"})
+        elif outcome == "error":
+            ET.SubElement(tc, "error", attrib={"message": "error"})
+        elif outcome == "skip":
+            ET.SubElement(tc, "skipped", attrib={"message": "skipped"})
+    path.write_text(ET.tostring(suite, encoding="unicode"), encoding="utf-8")
+
+
+def _run_verify_report(
+    tmp_path,
+    *,
+    pytest_exit_code: int,
+    baseline_cases: list[tuple[str, str, str]],
+    expected_features: list[tuple[str, str]],
+    actual_cases: list[tuple[str, str, str]] | None = None,
+    actual_xml_raw: str | None = None,
+):
+    """Run verify_helpers.py verify-report and return (returncode, stdout, stderr, reward)."""
+    import json
+    import subprocess
+    import sys
+
+    from codeforge.factory.builder import _render_verify_helpers_py
+
+    helpers_path = tmp_path / "verify_helpers.py"
+    helpers_path.write_text(_render_verify_helpers_py(), encoding="utf-8")
+
+    baseline_xml = tmp_path / "baseline.xml"
+    _write_junit_xml(baseline_xml, baseline_cases)
+
+    expected_file = tmp_path / "expected_feature.json"
+    expected_file.write_text(
+        json.dumps([[cls_name, name] for cls_name, name in expected_features]),
+        encoding="utf-8",
+    )
+
+    actual_xml = tmp_path / "actual.xml"
+    if actual_xml_raw is not None:
+        actual_xml.write_text(actual_xml_raw, encoding="utf-8")
+    elif actual_cases is not None:
+        _write_junit_xml(actual_xml, actual_cases)
+
+    reward_file = tmp_path / "reward.txt"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(helpers_path),
+            "verify-report",
+            "--pytest-exit-code",
+            str(pytest_exit_code),
+            "--baseline-junit",
+            str(baseline_xml),
+            "--expected-feature",
+            str(expected_file),
+            "--actual-junit",
+            str(actual_xml),
+            "--reward-file",
+            str(reward_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    reward_text = reward_file.read_text(encoding="utf-8")
+    return proc.returncode, proc.stdout, proc.stderr, reward_text
+
+
+def test_verify_report_fractional_partial_and_full_rewards(tmp_path) -> None:
+    baseline = [
+        ("tests.test_base", "test_ok", "pass"),
+        ("tests.test_base", "test_known_skip", "skip"),
+    ]
+    features = [("tests.test_feat", f"test_f{i}") for i in range(1, 9)]
+
+    # 6 of 8 passing feature tests -> 0.75
+    actual_partial = baseline + [
+        (cls_name, name, "pass" if idx < 6 else "fail")
+        for idx, (cls_name, name) in enumerate(features)
+    ]
+    rc, _, err, reward = _run_verify_report(
+        tmp_path,
+        pytest_exit_code=1,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_cases=actual_partial,
+    )
+    assert rc == 1
+    assert reward == "0.75\n"
+    assert "VERIFY_FAIL[TEST_FAILURE]" in err
+    assert "(6/8 passed, reward=0.75)" in err
+
+    # 8 of 8 passing feature tests -> 1.0
+    actual_full = baseline + [(cls_name, name, "pass") for cls_name, name in features]
+    rc, out, err, reward = _run_verify_report(
+        tmp_path,
+        pytest_exit_code=0,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_cases=actual_full,
+    )
+    assert rc == 0
+    assert reward == "1.0\n"
+    assert "VERIFY_PASS:" in out
+    assert err == ""
+
+    # 0 of 8 passing feature tests -> 0.0
+    actual_zero = baseline + [(cls_name, name, "fail") for cls_name, name in features]
+    rc, _, err, reward = _run_verify_report(
+        tmp_path,
+        pytest_exit_code=1,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_cases=actual_zero,
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[TEST_FAILURE]" in err
+    assert "(0/8 passed, reward=0.0)" in err
+
+
+def test_verify_report_zero_reward_rules(tmp_path) -> None:
+    baseline = [
+        ("tests.test_base", "test_ok", "pass"),
+        ("tests.test_base", "test_known_skip", "skip"),
+    ]
+    features = [("tests.test_feat", f"test_f{i}") for i in range(1, 5)]
+
+    # 1. Missing JUnit with pytest_exit_code == 0 -> EARLY_EXIT and non-zero -> NO_REPORT
+    for sub, code, expected_tag in [
+        ("missing_rc0", 0, "EARLY_EXIT"),
+        ("missing_rc2", 2, "VERIFY_FAIL[NO_REPORT]"),
+    ]:
+        workdir = tmp_path / sub
+        workdir.mkdir()
+        rc, _, err, reward = _run_verify_report(
+            workdir,
+            pytest_exit_code=code,
+            baseline_cases=baseline,
+            expected_features=features,
+            actual_cases=None,
+        )
+        assert rc == 1
+        assert reward == "0.0\n"
+        assert expected_tag in err
+
+    # 2. Invalid/corrupt actual JUnit XML -> INVALID_REPORT
+    workdir = tmp_path / "invalid_xml"
+    workdir.mkdir()
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=0,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_xml_raw="<not valid xml",
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "INVALID_REPORT" in err
+
+    # 3. Empty expected feature list -> VERIFY_FAIL[NO_FEATURE_TESTS]
+    workdir = tmp_path / "no_feature"
+    workdir.mkdir()
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=0,
+        baseline_cases=baseline,
+        expected_features=[],
+        actual_cases=baseline,
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[NO_FEATURE_TESTS]" in err
+
+    # 4. Baseline JUnit itself has failure -> VERIFY_FAIL[BASELINE_INVALID]
+    workdir = tmp_path / "baseline_invalid"
+    workdir.mkdir()
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=0,
+        baseline_cases=[("tests.test_base", "test_ok", "fail")],
+        expected_features=features,
+        actual_cases=[("tests.test_base", "test_ok", "pass")]
+        + [(cls_name, name, "pass") for cls_name, name in features],
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[BASELINE_INVALID]" in err
+
+    # 5. Missing expected feature test -> VERIFY_FAIL[MISSING_FEATURE]
+    workdir = tmp_path / "missing_feature"
+    workdir.mkdir()
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=0,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_cases=baseline + [(cls_name, name, "pass") for cls_name, name in features[:-1]],
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[MISSING_FEATURE]" in err
+
+    # 6. Skipped feature test -> VERIFY_FAIL[SKIPPED_FEATURE]
+    workdir = tmp_path / "skipped_feature"
+    workdir.mkdir()
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=0,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_cases=baseline
+        + [(features[0][0], features[0][1], "skip")]
+        + [(cls_name, name, "pass") for cls_name, name in features[1:]],
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[SKIPPED_FEATURE]" in err
+
+    # 7. Missing baseline test -> VERIFY_FAIL[MISSING_BASELINE]
+    workdir = tmp_path / "missing_baseline"
+    workdir.mkdir()
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=0,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_cases=[baseline[0]] + [(cls_name, name, "pass") for cls_name, name in features],
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[MISSING_BASELINE]" in err
+
+    # 8. Extra skip on baseline test -> VERIFY_FAIL[EXTRA_SKIPS]
+    workdir = tmp_path / "extra_skips"
+    workdir.mkdir()
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=0,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_cases=[
+            ("tests.test_base", "test_ok", "skip"),
+            ("tests.test_base", "test_known_skip", "skip"),
+        ]
+        + [(cls_name, name, "pass") for cls_name, name in features],
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[EXTRA_SKIPS]" in err
+
+    # 9. Incomplete execution total -> VERIFY_FAIL[INCOMPLETE_EXECUTION]
+    # All unique baseline & feature nodeids present, but fewer total executions than expected
+    workdir = tmp_path / "incomplete"
+    workdir.mkdir()
+    dup_baseline = baseline + [("tests.test_base", "test_ok", "pass")]
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=0,
+        baseline_cases=dup_baseline,
+        expected_features=features,
+        actual_cases=baseline + [(cls_name, name, "pass") for cls_name, name in features],
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[INCOMPLETE_EXECUTION]" in err
+
+    # 10. Baseline regression failure even if all feature tests pass -> 0.0
+    workdir = tmp_path / "baseline_regression"
+    workdir.mkdir()
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=1,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_cases=[
+            ("tests.test_base", "test_ok", "fail"),
+            ("tests.test_base", "test_known_skip", "skip"),
+        ]
+        + [(cls_name, name, "pass") for cls_name, name in features],
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[TEST_FAILURE]" in err
+    assert "Baseline regression" in err
+
+    # 11. Non-zero pytest exit code without recorded feature failures -> VERIFY_FAIL[PYTEST_EXIT]
+    workdir = tmp_path / "pytest_exit"
+    workdir.mkdir()
+    rc, _, err, reward = _run_verify_report(
+        workdir,
+        pytest_exit_code=3,
+        baseline_cases=baseline,
+        expected_features=features,
+        actual_cases=baseline + [(cls_name, name, "pass") for cls_name, name in features],
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[PYTEST_EXIT]" in err
+
+
+def test_rendered_test_sh_invokes_verify_report_with_reward_file(tmp_path) -> None:
+    from codeforge.factory.builder import _render_test_sh
+
+    spec_dir = _write_dummy_spec(tmp_path)
+    spec = load_task_spec(spec_dir)
+    test_sh = _render_test_sh(spec)
+    assert 'echo "0.0" > "$REWARD_FILE"' in test_sh
+    assert '--reward-file "$REWARD_FILE" || true' in test_sh
+    assert "if python /tests/verify_helpers.py verify-report" not in test_sh
+
+
+def test_agent_apt_packages_only_in_agent_dockerfile_and_agent_timeout_split() -> None:
+    from codeforge.factory.builder import (
+        _render_environment_dockerfile,
+        _render_task_toml,
+        _render_verifier_dockerfile,
+    )
+
+    for task_id in (
+        "duration",
+        "file_secrets",
+        "option_conflicts",
+        "task4_option_alias",
+        "task5_multiple_count",
+    ):
+        spec = load_task_spec(PROJECT_ROOT / "specs" / task_id)
+        assert spec.container.apt_packages == ["less"]
+        assert spec.container.agent_apt_packages == ["tmux"]
+        assert spec.container.timeout_sec == 600.0
+        assert spec.container.agent_timeout_sec == 1800.0
+
+        env_df = _render_environment_dockerfile(spec)
+        ver_df = _render_verifier_dockerfile(spec, "test_feat.py")
+        assert "apt-get install -y --no-install-recommends git ca-certificates less tmux" in env_df
+        assert "tmux" not in ver_df
+        assert "apt-get install -y --no-install-recommends git ca-certificates less" in ver_df
+
+        parsed = tomllib.loads(_render_task_toml(spec, "a" * 64))
+        assert parsed["agent"]["timeout_sec"] == 1800.0
+        assert parsed["environment"]["build_timeout_sec"] == 600.0
+        assert parsed["verifier"]["timeout_sec"] == 600.0
+        assert parsed["verifier"]["environment"]["build_timeout_sec"] == 600.0
+
+    # Extra agent-only packages also stay strictly out of the verifier Dockerfile
+    base_spec = load_task_spec(PROJECT_ROOT / "specs" / "duration")
+    custom_spec = base_spec.model_copy(
+        update={
+            "container": base_spec.container.model_copy(
+                update={"agent_apt_packages": ["tmux", "vim"], "agent_timeout_sec": 2400.0}
+            )
+        }
+    )
+    assert "vim" in _render_environment_dockerfile(custom_spec)
+    assert "tmux" not in _render_verifier_dockerfile(custom_spec, "test_duration.py")
+    assert "vim" not in _render_verifier_dockerfile(custom_spec, "test_duration.py")
+    custom_toml = tomllib.loads(_render_task_toml(custom_spec, "a" * 64))
+    assert custom_toml["agent"]["timeout_sec"] == 2400.0
+    assert custom_toml["environment"]["build_timeout_sec"] == 600.0
+
+    with pytest.raises(ValidationError):
+        TaskContainerConfig(
+            base_image="python:3.13-slim",
+            pytest_version="9.2.0",
+            flit_core_version="3.12.0",
+            agent_timeout_sec=0.0,
+        )

@@ -869,3 +869,6 @@ def test_render_draft_spec_toml_always_pins_apt_packages_less() -> None:
     )
     parsed = tomllib.loads(rendered)
     assert parsed["container"]["apt_packages"] == ["less"]
+    assert parsed["container"]["agent_apt_packages"] == ["tmux"]
+    assert parsed["container"]["timeout_sec"] == 600.0
+    assert parsed["container"]["agent_timeout_sec"] == 1800.0

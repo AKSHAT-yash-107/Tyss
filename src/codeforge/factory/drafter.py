@@ -603,7 +603,10 @@ def _render_draft_spec_toml(
         pytest_version=CLICK_PYTEST_VERSION,
         flit_core_version=CLICK_FLIT_CORE_VERSION,
         apt_packages=["less"],
+        agent_apt_packages=["tmux"],
         verifier_repo_dir="/opt/click-clean",
+        timeout_sec=600.0,
+        agent_timeout_sec=1800.0,
         verifier_network_mode="no-network",
         agent_network_mode="no-network",
         agent_allowed_hosts=[],
@@ -611,6 +614,9 @@ def _render_draft_spec_toml(
     keywords = ["python", "click", "cli", draft_id]
     feature_test_rel = f"tests/test_{draft_id}.py"
 
+    agent_apt_items = ", ".join(
+        _escape_toml_string(p) for p in default_container.agent_apt_packages
+    )
     lines: list[str] = [
         "[task]",
         f"name = {_escape_toml_string(f'codeforge/{draft_id}')}",
@@ -647,11 +653,13 @@ def _render_draft_spec_toml(
                 "apt_packages = "
                 f"[{', '.join(_escape_toml_string(p) for p in default_container.apt_packages)}]"
             ),
+            f"agent_apt_packages = [{agent_apt_items}]",
             f"agent_user = {_escape_toml_string(default_container.agent_user)}",
             f"verifier_runner_user = {_escape_toml_string(default_container.verifier_runner_user)}",
             f"workdir = {_escape_toml_string(default_container.workdir)}",
             f"verifier_repo_dir = {_escape_toml_string(default_container.verifier_repo_dir)}",
             f"timeout_sec = {default_container.timeout_sec}",
+            f"agent_timeout_sec = {default_container.agent_timeout_sec}",
             f"cpus = {default_container.cpus}",
             f"memory_mb = {default_container.memory_mb}",
             f"storage_mb = {default_container.storage_mb}",

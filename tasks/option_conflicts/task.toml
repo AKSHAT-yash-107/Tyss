@@ -17,7 +17,7 @@ feature = "option_conflicts"
 reference_patch_sha256 = "ab7d825a3f596f08cb2b4976735d44181ccb0b30f3d10d2fafc0826a5736863c"
 
 [agent]
-timeout_sec = 600.0
+timeout_sec = 1800.0
 user = "agent"
 network_mode = "no-network"
 

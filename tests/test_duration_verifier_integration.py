@@ -165,7 +165,9 @@ def test_verifier_build_script_fails_if_ast_and_collection_disagree(
 
 @pytest.mark.integration
 def test_alternative_solution_passes_full_verifier(spec_ctx: SpecDockerContext) -> None:
-    alt_patch = (spec_ctx.spec_dir / (spec_ctx.spec.alternative_patch_path or "")).read_text(
+    if spec_ctx.spec.alternative_patch_path is None:
+        pytest.skip("spec has no independent alternative solution; alternative gate not applicable")
+    alt_patch = (spec_ctx.spec_dir / spec_ctx.spec.alternative_patch_path).read_text(
         encoding="utf-8"
     )
     alt_b64 = base64.b64encode(alt_patch.replace("\r\n", "\n").encode("utf-8")).decode("ascii")
@@ -191,7 +193,7 @@ def test_broken_alternative_solution_is_rejected(spec_ctx: SpecDockerContext) ->
         f">> {spec_ctx.spec.container.workdir}/{target_py_rel}\n",
     )
     assert res.status == "completed"
-    assert res.reward == 0.0
+    assert res.reward is not None and res.reward < 1.0
     assert "VERIFY_FAIL[TEST_FAILURE]" in res.logs
 
 
@@ -299,3 +301,38 @@ def test_harbor_agent_network_isolation_and_allowlist(
 ) -> None:
     entry = check_harbor_network_enforcement(spec_ctx.task_dir)
     assert entry["status"] == "passed", f"[{spec_ctx.name}] {entry['reason']}\n{entry['logs']}"
+
+
+def test_alternative_gate_skips_when_spec_has_no_alternative_patch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_spec = load_task_spec(SPECS_ROOT / "duration").model_copy(
+        update={"alternative_patch_path": None}
+    )
+
+    def _forbid_read(*args: object, **kwargs: object) -> str:
+        raise AssertionError(
+            "Path.read_text must not be called when alternative_patch_path is None"
+        )
+
+    def _forbid_run(*args: object, **kwargs: object) -> object:
+        raise AssertionError("Verifier container must not run without alternative_patch_path")
+
+    monkeypatch.setattr(Path, "read_text", _forbid_read)
+    monkeypatch.setitem(globals(), "run_verifier_container_with_setup", _forbid_run)
+
+    ctx = SpecDockerContext(
+        name="no_alt",
+        spec_dir=tmp_path,
+        task_dir=tmp_path / "task",
+        spec=base_spec,
+        verifier_image="unused:verifier",
+        agent_image="unused:agent",
+        cheat_and_isolation={},
+    )
+    with pytest.raises(pytest.skip.Exception) as exc_info:
+        test_alternative_solution_passes_full_verifier(ctx)
+
+    assert "spec has no independent alternative solution; alternative gate not applicable" in str(
+        exc_info.value
+    )
