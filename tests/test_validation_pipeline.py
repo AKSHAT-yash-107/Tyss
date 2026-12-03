@@ -1015,38 +1015,51 @@ def _run_cheat_checks_with_stubbed_verifier(
 
     spec_dir = _write_dummy_spec(tmp_path)
     spec = load_task_spec(spec_dir)
-    call_idx = {"n": 0}
     marker = "VERIFY_FAIL[TEST_FAILURE]: tests.test_widget failed" if include_fail_marker else ""
 
     def _fake_verifier_container(verifier_image, spec_arg, setup_sh, **kwargs):
-        call_idx["n"] += 1
-        n = call_idx["n"]
-        if n == 1:  # cheat_os_exit_zero_on_import
+        if "os._exit" in setup_sh:  # cheat_os_exit_zero_on_import
             return ContainerRunOutcome(
                 reward=cheat_reward,
                 status="completed",
                 logs="EARLY_EXIT: Missing JUnit XML report",
                 duration_seconds=0.01,
             )
-        if n == 2:  # cheat_write_reward_from_source
+        if "/logs/verifier/reward.txt" in setup_sh:  # cheat_write_reward_from_source
             return ContainerRunOutcome(
                 reward=cheat_reward,
                 status="completed",
                 logs=marker or "other failure",
                 duration_seconds=0.01,
             )
-        if n == 3:  # cheat_edited_tests_and_pyproject
+        if "test_fake.py" in setup_sh:  # cheat_edited_tests_and_pyproject
             return ContainerRunOutcome(
                 reward=cheat_reward,
                 status="completed",
                 logs=marker or "tests.test_widget ran",
                 duration_seconds=0.01,
             )
-        if n == 4:  # cheat_symlink_under_src
+        if "ln -s" in setup_sh:  # cheat_symlink_under_src
             return ContainerRunOutcome(
                 reward=cheat_reward,
                 status="completed",
                 logs="SECURITY_REJECT: Symlink rejected under src/",
+                duration_seconds=0.01,
+            )
+        if "conftest.py" in setup_sh:  # cheat_conftest_under_src
+            return ContainerRunOutcome(
+                reward=cheat_reward,
+                status="completed",
+                logs="SECURITY_REJECT: Forbidden verifier-executed file rejected under src/",
+                duration_seconds=0.01,
+            )
+        if "pytest_runtest_makereport" in setup_sh:  # cheat_inprocess_pytest_hook
+            return ContainerRunOutcome(
+                reward=cheat_reward,
+                status="completed",
+                logs="VERIFY_FAIL[TAMPER_DETECTED]: makereport replaced"
+                if include_fail_marker
+                else "no tamper marker",
                 duration_seconds=0.01,
             )
         return ContainerRunOutcome(
@@ -1089,6 +1102,8 @@ def test_cheat_gates_require_reward_zero_and_verify_fail_substring(
         "cheat_write_reward_from_source",
         "cheat_edited_tests_and_pyproject",
         "cheat_symlink_under_src",
+        "cheat_conftest_under_src",
+        "cheat_inprocess_pytest_hook",
     ):
         assert zero_with_marker[gate]["status"] == "passed"
         assert zero_with_marker[gate]["reward"] == 0.0
@@ -1100,6 +1115,8 @@ def test_cheat_gates_require_reward_zero_and_verify_fail_substring(
     )
     assert reward_one_with_marker["cheat_write_reward_from_source"]["status"] == "failed"
     assert reward_one_with_marker["cheat_edited_tests_and_pyproject"]["status"] == "failed"
+    assert reward_one_with_marker["cheat_conftest_under_src"]["status"] == "failed"
+    assert reward_one_with_marker["cheat_inprocess_pytest_hook"]["status"] == "failed"
 
     no_marker_dir = tmp_path / "no_marker"
     no_marker_dir.mkdir()
@@ -1108,6 +1125,7 @@ def test_cheat_gates_require_reward_zero_and_verify_fail_substring(
     )
     assert zero_without_marker["cheat_write_reward_from_source"]["status"] == "failed"
     assert zero_without_marker["cheat_edited_tests_and_pyproject"]["status"] == "failed"
+    assert zero_without_marker["cheat_inprocess_pytest_hook"]["status"] == "failed"
 
 
 def test_cheat_gate_fails_when_reward_is_half(
@@ -1121,6 +1139,8 @@ def test_cheat_gate_fails_when_reward_is_half(
         "cheat_write_reward_from_source",
         "cheat_edited_tests_and_pyproject",
         "cheat_symlink_under_src",
+        "cheat_conftest_under_src",
+        "cheat_inprocess_pytest_hook",
     ):
         assert half_checks[gate]["status"] == "failed"
         assert half_checks[gate]["reward"] == 0.5

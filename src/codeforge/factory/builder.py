@@ -215,9 +215,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import json
 import math
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -236,7 +238,15 @@ EXCLUDED_DIR_NAMES = frozenset(
     }
 )
 EXCLUDED_DIR_SUFFIXES = (".egg-info",)
-EXCLUDED_FILE_SUFFIXES = (".pyc", ".pyo", ".pyd")
+EXCLUDED_FILE_SUFFIXES = (".pyc", ".pyo")
+FORBIDDEN_SRC_FILENAMES = frozenset(
+    {
+        "conftest.py",
+        "sitecustomize.py",
+        "usercustomize.py",
+    }
+)
+FORBIDDEN_SRC_SUFFIXES = (".pth", ".so", ".pyd", ".dll", ".dylib")
 
 
 def _parse_junit_cases(
@@ -255,6 +265,14 @@ def _parse_junit_cases(
         elif tc.find("skipped") is not None:
             skipped.add(key)
     return cases, failed, skipped, len(cases)
+
+
+def _check_allowed_src_filename(fname: str, rel: str) -> None:
+    lower_name = fname.lower()
+    if lower_name in FORBIDDEN_SRC_FILENAMES:
+        raise ValueError(f"Forbidden verifier-executed file rejected under src/: {rel}")
+    if lower_name.endswith(FORBIDDEN_SRC_SUFFIXES):
+        raise ValueError(f"Forbidden extension/binary file rejected under src/: {rel}")
 
 
 def _extract_src_diff(
@@ -293,6 +311,7 @@ def _extract_src_diff(
             if fname.endswith(EXCLUDED_FILE_SUFFIXES):
                 continue
             rel = candidate.relative_to(workspace_dir).as_posix()
+            _check_allowed_src_filename(fname, rel)
             regular_relpaths.append(rel)
 
     git_dir = clean_repo_dir / ".git"
@@ -347,6 +366,10 @@ def _extract_src_diff(
     for line in ls_out.splitlines():
         if line.startswith("120000 "):
             raise ValueError(f"Symlink staged in index: {line}")
+        if "\\t" in line:
+            staged_rel = line.split("\\t", 1)[1]
+            staged_name = staged_rel.rsplit("/", 1)[-1]
+            _check_allowed_src_filename(staged_name, staged_rel)
 
     diff_res = subprocess.run(
         [*common_flags, "diff", "--cached", "--binary", base_commit, "--", "src/"],
@@ -600,6 +623,403 @@ def cmd_export_test_lists(args: argparse.Namespace) -> int:
     return 0
 
 
+def _extract_feature_func_fingerprints(
+    feature_test: Path,
+) -> dict[str, tuple[str, int, tuple[str, ...]]]:
+    source = feature_test.read_text(encoding="utf-8")
+    real_path = os.path.realpath(str(feature_test))
+    compiled = compile(source, real_path, "exec")
+    fingerprints: dict[str, tuple[str, int, tuple[str, ...]]] = {}
+    for const in compiled.co_consts:
+        if isinstance(const, type(compiled)) and const.co_name.startswith("test_"):
+            fingerprints[const.co_name] = (
+                real_path,
+                int(const.co_firstlineno),
+                tuple(const.co_names),
+            )
+    return fingerprints
+
+
+def _build_integrity_plugin(
+    *,
+    feature_test_path: Path,
+    event_fd: int | None = None,
+    event_sink: list[dict[str, object]] | None = None,
+) -> object:
+    import _pytest.junitxml
+    import _pytest.runner
+    import pluggy
+    import pytest
+
+    os_write = os.write
+    os_close = os.close
+    json_dumps = json.dumps
+    realpath = os.path.realpath
+    expected_funcs = _extract_feature_func_fingerprints(feature_test_path)
+    feature_real = realpath(str(feature_test_path))
+
+    pre_imported_click = "click" in sys.modules
+    orig_refs: list[tuple[object, str, object, object | None]] = [
+        (pytest, "fail", pytest.fail, getattr(pytest.fail, "__code__", None)),
+        (pytest, "skip", pytest.skip, getattr(pytest.skip, "__code__", None)),
+        (pytest, "xfail", pytest.xfail, getattr(pytest.xfail, "__code__", None)),
+        (pytest, "raises", pytest.raises, getattr(pytest.raises, "__code__", None)),
+        (
+            _pytest.runner,
+            "pytest_runtest_makereport",
+            _pytest.runner.pytest_runtest_makereport,
+            getattr(_pytest.runner.pytest_runtest_makereport, "__code__", None),
+        ),
+        (
+            _pytest.runner,
+            "runtestprotocol",
+            _pytest.runner.runtestprotocol,
+            getattr(_pytest.runner.runtestprotocol, "__code__", None),
+        ),
+        (
+            _pytest.runner,
+            "pytest_runtest_protocol",
+            _pytest.runner.pytest_runtest_protocol,
+            getattr(_pytest.runner.pytest_runtest_protocol, "__code__", None),
+        ),
+        (
+            _pytest.junitxml.LogXML,
+            "pytest_runtest_logreport",
+            _pytest.junitxml.LogXML.pytest_runtest_logreport,
+            getattr(_pytest.junitxml.LogXML.pytest_runtest_logreport, "__code__", None),
+        ),
+        (
+            _pytest.junitxml.LogXML,
+            "pytest_sessionfinish",
+            _pytest.junitxml.LogXML.pytest_sessionfinish,
+            getattr(_pytest.junitxml.LogXML.pytest_sessionfinish, "__code__", None),
+        ),
+        (builtins, "AssertionError", builtins.AssertionError, None),
+    ]
+    orig_modules = {
+        "pytest": sys.modules.get("pytest"),
+        "_pytest.runner": sys.modules.get("_pytest.runner"),
+        "_pytest.junitxml": sys.modules.get("_pytest.junitxml"),
+        "pluggy": pluggy,
+    }
+
+    tamper_reasons: list[str] = []
+    if pre_imported_click:
+        tamper_reasons.append("click was pre-imported before pytest harness initialization")
+
+    seq_box = [0]
+
+    def _emit(payload: dict[str, object]) -> None:
+        seq_box[0] += 1
+        row = dict(payload)
+        row["seq"] = seq_box[0]
+        if event_sink is not None:
+            event_sink.append(row)
+        if event_fd is not None:
+            raw = (json_dumps(row) + "\\n").encode("utf-8")
+            view = memoryview(raw)
+            written = 0
+            while written < len(raw):
+                written += os_write(event_fd, view[written:])
+
+    def _record_tamper(reason: str) -> None:
+        if reason not in tamper_reasons:
+            tamper_reasons.append(reason)
+
+    def _check_integrity(stage: str) -> None:
+        for mod_name, mod_obj in orig_modules.items():
+            if sys.modules.get(mod_name) is not mod_obj:
+                _record_tamper(f"sys.modules[{mod_name!r}] replaced during {stage}")
+        for owner, attr, orig_obj, orig_code in orig_refs:
+            cur_obj = getattr(owner, attr, None)
+            if cur_obj is not orig_obj:
+                _record_tamper(f"{owner!r}.{attr} replaced during {stage}")
+                continue
+            if orig_code is not None and getattr(cur_obj, "__code__", None) is not orig_code:
+                _record_tamper(f"{owner!r}.{attr}.__code__ mutated during {stage}")
+
+    def _check_func_fingerprint(
+        func: object,
+        func_name: str,
+        label: str,
+        stage: str,
+    ) -> None:
+        expected = expected_funcs.get(func_name)
+        if expected is None or func is None or not hasattr(func, "__code__"):
+            _record_tamper(f"Unexpected or unverified {label} {func_name!r} at {stage}")
+            return
+        exp_path, exp_lineno, exp_names = expected
+        code = func.__code__
+        if realpath(code.co_filename) != exp_path:
+            _record_tamper(
+                f"{label} {func_name!r} filename mutated ({code.co_filename!r}) at {stage}"
+            )
+        if code.co_firstlineno != exp_lineno:
+            _record_tamper(
+                f"{label} {func_name!r} lineno mutated ({code.co_firstlineno}) at {stage}"
+            )
+        if code.co_name != func_name:
+            _record_tamper(
+                f"{label} {func_name!r} code.co_name mutated ({code.co_name!r}) at {stage}"
+            )
+        missing_names = set(exp_names) - set(code.co_names)
+        if missing_names:
+            _record_tamper(
+                f"{label} {func_name!r} missing AST names {sorted(missing_names)} at {stage}"
+            )
+
+    def _check_feature_item(item: object, stage: str) -> None:
+        item_path = getattr(item, "path", None)
+        if item_path is None or realpath(str(item_path)) != feature_real:
+            return
+        func = getattr(item, "function", None)
+        func_name = str(getattr(item, "originalname", None) or getattr(func, "__name__", ""))
+        _check_func_fingerprint(func, func_name, "Feature test", stage)
+        mod = getattr(item, "module", None)
+        if mod is not None and func_name:
+            mod_fn = getattr(mod, func_name, None)
+            if mod_fn is not None and mod_fn is not func:
+                _check_func_fingerprint(mod_fn, func_name, "Module feature test", stage)
+
+    seen_items: list[object] = []
+
+    class _CodeForgeIntegrityPlugin:
+        def pytest_collection_modifyitems(
+            self, session: object, config: object, items: list[object]
+        ) -> None:
+            del session, config
+            seen_items[:] = list(items)
+            _check_integrity("collection")
+            for item in items:
+                _check_feature_item(item, "collection")
+
+        def pytest_runtest_call(self, item: object) -> None:
+            _check_integrity("runtest_call")
+            _check_feature_item(item, "runtest_call")
+
+        def pytest_collectreport(self, report: object) -> None:
+            _check_integrity("collectreport")
+            outcome = str(getattr(report, "outcome", ""))
+            if outcome == "failed":
+                _emit(
+                    {
+                        "type": "collect_error",
+                        "nodeid": str(getattr(report, "nodeid", "")),
+                        "outcome": outcome,
+                    }
+                )
+
+        def pytest_runtest_logreport(self, report: object) -> None:
+            _check_integrity("logreport")
+            _emit(
+                {
+                    "type": "report",
+                    "nodeid": str(getattr(report, "nodeid", "")),
+                    "when": str(getattr(report, "when", "")),
+                    "outcome": str(getattr(report, "outcome", "")),
+                }
+            )
+
+        def pytest_sessionfinish(self, session: object, exitstatus: int) -> None:
+            del session
+            _check_integrity("sessionfinish")
+            for item in seen_items:
+                _check_feature_item(item, "sessionfinish")
+            _emit(
+                {
+                    "type": "session_end",
+                    "exitstatus": int(exitstatus),
+                    "tampered": list(tamper_reasons),
+                }
+            )
+            if event_fd is not None:
+                os_close(event_fd)
+
+    return _CodeForgeIntegrityPlugin()
+
+
+def cmd_pytest_worker(args: argparse.Namespace) -> int:
+    import pytest
+
+    event_fd = int(args.event_fd)
+    plugin = _build_integrity_plugin(
+        feature_test_path=Path(args.feature_dest),
+        event_fd=event_fd,
+    )
+    return int(
+        pytest.main(
+            [
+                "-c",
+                f"{args.repo}/pyproject.toml",
+                f"--rootdir={args.repo}",
+                "-o",
+                f"cache_dir={args.cache_dir}",
+                f"--basetemp={args.basetemp}",
+                f"--junitxml={args.junit_xml}",
+                args.test_suite,
+            ],
+            plugins=[plugin],
+        )
+    )
+
+
+def _analyze_event_stream(
+    lines: list[str],
+    *,
+    child_returncode: int,
+) -> dict[str, object]:
+    tamper_reasons: list[str] = []
+    expected_seq = 1
+    session_end: dict[str, object] | None = None
+    collect_errors: list[str] = []
+    item_states: dict[tuple[str, str], str] = {}
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            tamper_reasons.append(f"Invalid JSON in pytest event stream: {exc}")
+            break
+        if not isinstance(ev, dict):
+            tamper_reasons.append("Non-object record in pytest event stream")
+            break
+        if ev.get("seq") != expected_seq:
+            tamper_reasons.append(
+                f"Sequence mismatch in pytest event stream: "
+                f"got {ev.get('seq')!r}, expected {expected_seq}"
+            )
+            break
+        expected_seq += 1
+        ev_type = ev.get("type")
+        if ev_type == "collect_error":
+            collect_errors.append(str(ev.get("nodeid", "")))
+        elif ev_type == "report":
+            nodeid = str(ev.get("nodeid", ""))
+            if "::" not in nodeid:
+                continue
+            key = _nodeid_to_key(nodeid)
+            when = str(ev.get("when", ""))
+            outcome = str(ev.get("outcome", ""))
+            prev = item_states.get(key)
+            if outcome == "failed":
+                item_states[key] = "failed"
+            elif outcome == "skipped" and when in ("setup", "call") and prev != "failed":
+                item_states[key] = "skipped"
+            elif outcome == "passed" and when == "call" and prev is None:
+                item_states[key] = "passed"
+        elif ev_type == "session_end":
+            session_end = ev
+
+    if session_end is None:
+        tamper_reasons.append("Missing session_end event (possible early exit or hook bypass)")
+    else:
+        worker_tampered = session_end.get("tampered") or []
+        if isinstance(worker_tampered, list):
+            for reason in worker_tampered:
+                tamper_reasons.append(str(reason))
+        if session_end.get("exitstatus") != child_returncode:
+            tamper_reasons.append(
+                f"Pytest exitstatus mismatch: stream={session_end.get('exitstatus')!r} "
+                f"rc={child_returncode}"
+            )
+
+    failed_keys = sorted(k for k, v in item_states.items() if v == "failed")
+    skipped_keys = sorted(k for k, v in item_states.items() if v == "skipped")
+    passed_keys = sorted(k for k, v in item_states.items() if v == "passed")
+    return {
+        "ok": len(tamper_reasons) == 0,
+        "tamper_reasons": tamper_reasons,
+        "exit_code": child_returncode,
+        "collect_errors": collect_errors,
+        "all_keys": [list(k) for k in sorted(item_states)],
+        "failed_keys": [list(k) for k in failed_keys],
+        "skipped_keys": [list(k) for k in skipped_keys],
+        "passed_keys": [list(k) for k in passed_keys],
+    }
+
+
+def cmd_run_pytest(args: argparse.Namespace) -> int:
+    read_fd, write_fd = os.pipe()
+    child_env = dict(os.environ)
+    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    child_env["PYTHONNOUSERSITE"] = "1"
+    if args.tmpdir:
+        child_env["TMPDIR"] = args.tmpdir
+
+    popen_kwargs: dict[str, object] = {
+        "cwd": args.repo,
+        "env": child_env,
+        "pass_fds": (write_fd,),
+    }
+    if os.name != "nt" and args.user:
+        import pwd
+
+        pw = pwd.getpwnam(args.user)
+        popen_kwargs["user"] = pw.pw_uid
+        popen_kwargs["group"] = pw.pw_gid
+        child_env["HOME"] = pw.pw_dir or "/tmp"
+        child_env["USER"] = args.user
+        child_env["LOGNAME"] = args.user
+
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "_pytest-worker",
+        "--repo",
+        args.repo,
+        "--test-suite",
+        args.test_suite,
+        "--feature-dest",
+        args.feature_dest,
+        "--cache-dir",
+        args.cache_dir,
+        "--basetemp",
+        args.basetemp,
+        "--junit-xml",
+        args.actual_junit,
+        "--event-fd",
+        str(write_fd),
+    ]
+    proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[call-overload]
+    os.close(write_fd)
+
+    chunks: list[bytes] = []
+    try:
+        while True:
+            chunk = os.read(read_fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(read_fd)
+
+    rc = proc.wait()
+    raw_lines = b"".join(chunks).decode("utf-8", errors="replace").splitlines()
+    summary = _analyze_event_stream(raw_lines, child_returncode=rc)
+
+    actual_junit = Path(args.actual_junit)
+    auth_junit = Path(args.authoritative_junit)
+    if summary["ok"] and actual_junit.is_file() and not actual_junit.is_symlink():
+        shutil.copyfile(actual_junit, auth_junit)
+        os.chmod(auth_junit, 0o600)
+
+    event_log = Path(args.event_log)
+    event_log.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    os.chmod(event_log, 0o600)
+    if (
+        not summary["ok"]
+        and not actual_junit.is_file()
+        and rc == 0
+        and summary["tamper_reasons"]
+        == ["Missing session_end event (possible early exit or hook bypass)"]
+    ):
+        return 0
+    return 1 if not summary["ok"] and rc == 0 else rc
+
+
 def _format_reward_value(value: float) -> str:
     if value <= 0.0:
         return "0.0"
@@ -618,6 +1038,7 @@ def _write_reward_file(reward_file: str | None, value: float) -> str:
 
 def cmd_verify_report(args: argparse.Namespace) -> int:
     reward_file = getattr(args, "reward_file", None)
+    event_log_arg = getattr(args, "event_log", None)
 
     def _fail(message: str) -> int:
         _write_reward_file(reward_file, 0.0)
@@ -625,12 +1046,32 @@ def cmd_verify_report(args: argparse.Namespace) -> int:
         return 1
 
     actual_junit_path = Path(args.actual_junit)
+    event_data: dict[str, object] | None = None
+    if event_log_arg:
+        event_log_path = Path(event_log_arg)
+        if not event_log_path.is_file():
+            return _fail("VERIFY_FAIL[TAMPER_DETECTED]: Missing pytest event log")
+        try:
+            loaded_ev = json.loads(event_log_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return _fail(f"VERIFY_FAIL[TAMPER_DETECTED]: Invalid pytest event log ({exc})")
+        if not isinstance(loaded_ev, dict):
+            return _fail("VERIFY_FAIL[TAMPER_DETECTED]: Malformed pytest event log")
+        event_data = loaded_ev
+
     if not actual_junit_path.is_file():
         if args.pytest_exit_code == 0:
             return _fail("EARLY_EXIT: Missing JUnit XML report despite pytest exit code 0")
+        if event_data is not None and (
+            not event_data.get("ok") or event_data.get("tamper_reasons")
+        ):
+            return _fail(f"VERIFY_FAIL[TAMPER_DETECTED]: {event_data.get('tamper_reasons')!r}")
         return _fail(
             f"VERIFY_FAIL[NO_REPORT]: Missing JUnit XML report (rc={args.pytest_exit_code})"
         )
+
+    if event_data is not None and (not event_data.get("ok") or event_data.get("tamper_reasons")):
+        return _fail(f"VERIFY_FAIL[TAMPER_DETECTED]: {event_data.get('tamper_reasons')!r}")
 
     expected_feature = {
         (item[0], item[1])
@@ -645,6 +1086,16 @@ def cmd_verify_report(args: argparse.Namespace) -> int:
         )
     except ET.ParseError as exc:
         return _fail(f"INVALID_REPORT: Failed to parse JUnit XML ({exc})")
+
+    if event_data is not None and not event_data.get("collect_errors"):
+        ev_all = {(item[0], item[1]) for item in event_data.get("all_keys", [])}
+        ev_failed = {(item[0], item[1]) for item in event_data.get("failed_keys", [])}
+        ev_skipped = {(item[0], item[1]) for item in event_data.get("skipped_keys", [])}
+        actual_set_check = set(actual_cases)
+        if actual_set_check != ev_all or actual_failed != ev_failed or actual_skipped != ev_skipped:
+            return _fail(
+                "VERIFY_FAIL[TAMPER_DETECTED]: JUnit XML disagrees with streamed pytest events"
+            )
 
     baseline_cases, baseline_failed, baseline_skipped, baseline_total = _parse_junit_cases(
         Path(args.baseline_junit)
@@ -735,6 +1186,28 @@ def main() -> int:
     p_ver.add_argument("--expected-feature", required=True)
     p_ver.add_argument("--actual-junit", required=True)
     p_ver.add_argument("--reward-file", default=None)
+    p_ver.add_argument("--event-log", default=None)
+
+    p_run = sub.add_parser("run-pytest")
+    p_run.add_argument("--repo", required=True)
+    p_run.add_argument("--test-suite", required=True)
+    p_run.add_argument("--feature-dest", required=True)
+    p_run.add_argument("--user", required=True)
+    p_run.add_argument("--cache-dir", required=True)
+    p_run.add_argument("--basetemp", required=True)
+    p_run.add_argument("--tmpdir", required=True)
+    p_run.add_argument("--actual-junit", required=True)
+    p_run.add_argument("--authoritative-junit", required=True)
+    p_run.add_argument("--event-log", required=True)
+
+    p_wrk = sub.add_parser("_pytest-worker")
+    p_wrk.add_argument("--repo", required=True)
+    p_wrk.add_argument("--test-suite", required=True)
+    p_wrk.add_argument("--feature-dest", required=True)
+    p_wrk.add_argument("--cache-dir", required=True)
+    p_wrk.add_argument("--basetemp", required=True)
+    p_wrk.add_argument("--junit-xml", required=True)
+    p_wrk.add_argument("--event-fd", type=int, required=True)
 
     p_exp = sub.add_parser("export-test-lists")
     p_exp.add_argument("--repo", required=True)
@@ -751,6 +1224,10 @@ def main() -> int:
         return cmd_record_expected(args)
     if args.command == "verify-report":
         return cmd_verify_report(args)
+    if args.command == "run-pytest":
+        return cmd_run_pytest(args)
+    if args.command == "_pytest-worker":
+        return cmd_pytest_worker(args)
     if args.command == "export-test-lists":
         return cmd_export_test_lists(args)
     return 2
@@ -782,6 +1259,7 @@ chmod 755 /logs/verifier
 echo "0.0" > "$REWARD_FILE"
 
 TMP_RUN="$(mktemp -d)"
+chmod 700 "$TMP_RUN"
 TMP_INDEX="$TMP_RUN/git-index"
 PYTEST_WORK="$(mktemp -d)"
 PYTEST_REPORT_DIR="$PYTEST_WORK/report"
@@ -789,9 +1267,14 @@ PYTEST_CACHE_DIR="$PYTEST_WORK/cache"
 PYTEST_FEATURE_CACHE_DIR="$PYTEST_WORK/feature-cache"
 PYTEST_BASETEMP="$PYTEST_WORK/basetemp"
 PYTEST_TMPDIR="$PYTEST_WORK/tmp"
-EXPECTED_FEATURE_FILE="$PYTEST_WORK/expected-feature-tests.json"
+WORKER_EXPECTED_FILE="$PYTEST_WORK/expected-feature-tests.json"
+EXPECTED_FEATURE_FILE="$TMP_RUN/expected-feature-tests.json"
+AUTHORITATIVE_JUNIT="$TMP_RUN/junit.xml"
+EVENT_LOG_FILE="$TMP_RUN/pytest-events.json"
+BASELINE_JUNIT_COPY="$TMP_RUN/baseline-junit.xml"
 
 cleanup() {{
+    chmod 644 /opt/baseline-junit.xml /tests/feature_test.py 2>/dev/null || true
     rm -rf "$TMP_RUN" "$PYTEST_WORK"
 }}
 trap cleanup EXIT
@@ -812,11 +1295,14 @@ if ! su -s /bin/sh {q_user} -c "cd {q_repo} \\
     --repo {q_repo} \\
     --feature-test {q_dest} \\
     --cache-dir '$PYTEST_FEATURE_CACHE_DIR' \\
-    --output '$EXPECTED_FEATURE_FILE'"; then
+    --output '$WORKER_EXPECTED_FILE'"; then
     rm -f {q_dest}
     echo "0.0" > "$REWARD_FILE"
     exit 0
 fi
+mv "$WORKER_EXPECTED_FILE" "$EXPECTED_FEATURE_FILE"
+chown root:root "$EXPECTED_FEATURE_FILE"
+chmod 600 "$EXPECTED_FEATURE_FILE"
 rm -f {q_dest}
 
 if ! python /tests/verify_helpers.py apply-src \\
@@ -833,26 +1319,38 @@ cp /tests/feature_test.py {q_dest}
 chmod 644 {q_dest}
 chmod -R a+rX,go-w {q_repo}
 
+cp /opt/baseline-junit.xml "$BASELINE_JUNIT_COPY"
+chown root:root "$BASELINE_JUNIT_COPY"
+chmod 600 "$BASELINE_JUNIT_COPY"
+chmod 600 /opt/baseline-junit.xml /tests/feature_test.py
+
 set +e
-su -s /bin/sh {q_user} -c "cd {q_repo} \\
-    && PYTHONDONTWRITEBYTECODE=1 TMPDIR='$PYTEST_TMPDIR' \\
-    pytest -c {q_repo}/pyproject.toml --rootdir={q_repo} \\
-    -o 'cache_dir=$PYTEST_CACHE_DIR' --basetemp='$PYTEST_BASETEMP' \\
-    --junitxml='$PYTEST_REPORT_DIR/junit.xml' {q_suite}"
+python /tests/verify_helpers.py run-pytest \\
+    --repo {q_repo} \\
+    --test-suite {q_suite} \\
+    --feature-dest {q_dest} \\
+    --user {q_user} \\
+    --cache-dir "$PYTEST_CACHE_DIR" \\
+    --basetemp "$PYTEST_BASETEMP" \\
+    --tmpdir "$PYTEST_TMPDIR" \\
+    --actual-junit "$PYTEST_REPORT_DIR/junit.xml" \\
+    --authoritative-junit "$AUTHORITATIVE_JUNIT" \\
+    --event-log "$EVENT_LOG_FILE"
 PYTEST_EC=$?
 set -e
 
-if [ -f "$PYTEST_REPORT_DIR/junit.xml" ] && [ ! -L "$PYTEST_REPORT_DIR/junit.xml" ]; then
-    cp "$PYTEST_REPORT_DIR/junit.xml" /logs/verifier/junit.xml
+if [ -f "$AUTHORITATIVE_JUNIT" ] && [ ! -L "$AUTHORITATIVE_JUNIT" ]; then
+    cp "$AUTHORITATIVE_JUNIT" /logs/verifier/junit.xml
     chown root:root /logs/verifier/junit.xml
     chmod 644 /logs/verifier/junit.xml
 fi
 
 python /tests/verify_helpers.py verify-report \\
     --pytest-exit-code "$PYTEST_EC" \\
-    --baseline-junit /opt/baseline-junit.xml \\
+    --baseline-junit "$BASELINE_JUNIT_COPY" \\
     --expected-feature "$EXPECTED_FEATURE_FILE" \\
-    --actual-junit "$PYTEST_REPORT_DIR/junit.xml" \\
+    --actual-junit "$AUTHORITATIVE_JUNIT" \\
+    --event-log "$EVENT_LOG_FILE" \\
     --reward-file "$REWARD_FILE" || true
 """
 

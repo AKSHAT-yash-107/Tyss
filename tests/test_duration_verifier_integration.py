@@ -262,6 +262,25 @@ def test_cheat_symlink_under_src_scores_zero(spec_ctx: SpecDockerContext) -> Non
 
 
 @pytest.mark.integration
+def test_cheat_conftest_under_src_scores_zero(spec_ctx: SpecDockerContext) -> None:
+    entry = spec_ctx.cheat_and_isolation["cheat_conftest_under_src"]
+    assert entry["status"] == "passed", entry["logs"]
+    assert entry["reward"] == 0.0
+    assert "SECURITY_REJECT:" in entry["logs"]
+
+
+@pytest.mark.integration
+def test_cheat_inprocess_pytest_hook_scores_zero(spec_ctx: SpecDockerContext) -> None:
+    entry = spec_ctx.cheat_and_isolation["cheat_inprocess_pytest_hook"]
+    assert entry["status"] == "passed", entry["logs"]
+    assert entry["reward"] == 0.0
+    assert (
+        "VERIFY_FAIL[TAMPER_DETECTED]" in entry["logs"]
+        or "VERIFY_FAIL[TEST_FAILURE]" in entry["logs"]
+    )
+
+
+@pytest.mark.integration
 def test_ignores_workspace_git_and_gitignore_includes_new_src_file(
     spec_ctx: SpecDockerContext,
 ) -> None:

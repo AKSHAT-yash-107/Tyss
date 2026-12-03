@@ -16,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import TypeAdapter, ValidationError
+
 from codeforge.factory.spec_validator import (
     analyze_feature_tests,
     format_toml_scalar,
@@ -34,6 +36,7 @@ from codeforge.schemas import (
     SourceEditBlock,
     TaskContainerConfig,
 )
+from codeforge.schemas.models import DockerImageStr, ShellSafeRelFileStr
 from codeforge.services.ai_provider import AIProvider, AIProviderError, AIRequestOptions, TokenUsage
 
 CLICK_BASE_REPO = "pallets/click"
@@ -46,6 +49,10 @@ CLICK_BASE_IMAGE = (
 CLICK_PYTEST_VERSION = "9.2.0"
 CLICK_FLIT_CORE_VERSION = "3.12.0"
 CLICK_LICENSE = "BSD-3-Clause"
+DEFAULT_CLICK_VERIFIER_IMAGE = "codeforge-click-draft-verifier:8.5.1"
+
+_SHELL_SAFE_REL_FILE_ADAPTER = TypeAdapter(ShellSafeRelFileStr)
+_DOCKER_IMAGE_ADAPTER = TypeAdapter(DockerImageStr)
 
 DEFAULT_MAX_REPAIRS = 3
 DEFAULT_MAX_OUTPUT_TOKENS = 8192
@@ -100,14 +107,116 @@ def _sanitize_markdown_text(value: str) -> str:
     return "".join(ch for ch in cleaned if ch in ("\n", "\t") or ord(ch) >= 0x20)
 
 
+def _validate_docker_image_ref(image: str) -> str:
+    try:
+        return _DOCKER_IMAGE_ADAPTER.validate_python(image)
+    except ValidationError as exc:
+        raise ValueError(f"Unsafe or invalid Docker verifier image: {image!r}") from exc
+
+
+def _validate_feature_test_rel_path(feature_test_rel: str) -> str:
+    try:
+        validated = _SHELL_SAFE_REL_FILE_ADAPTER.validate_python(feature_test_rel)
+    except ValidationError as exc:
+        raise ValueError(f"Unsafe or invalid feature_test_rel {feature_test_rel!r}: {exc}") from exc
+    if not validated.endswith(".py"):
+        raise ValueError(f"feature_test_rel must be a .py path: {feature_test_rel!r}")
+    return validated
+
+
+def _is_missing_docker_image_error(stderr: str) -> bool:
+    lowered = stderr.lower()
+    return "no such image" in lowered or "unable to find image" in lowered
+
+
+def _build_default_click_verifier_image(
+    tmp_dir: Path,
+    *,
+    verifier_image: str = DEFAULT_CLICK_VERIFIER_IMAGE,
+    timeout_sec: float = 300.0,
+) -> None:
+    """Build the generic Click 8.5.1 draft-verifier image on demand."""
+    build_dir = tmp_dir / "_click_verifier_image"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    dockerfile = (
+        f"FROM {CLICK_BASE_IMAGE}\n"
+        "RUN apt-get update \\\n"
+        "    && apt-get install -y --no-install-recommends git ca-certificates less \\\n"
+        "    && rm -rf /var/lib/apt/lists/* \\\n"
+        "    && useradd -m -u 1001 -s /bin/sh verifier\n"
+        "RUN PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \\\n"
+        f"    flit-core=={CLICK_FLIT_CORE_VERSION} pytest=={CLICK_PYTEST_VERSION}\n"
+        f"RUN git clone --depth 1 --branch {shlex.quote(CLICK_BASE_VERSION)} "
+        f"{shlex.quote(CLICK_BASE_REPO_URL)} /opt/click-clean \\\n"
+        f"    && git -C /opt/click-clean rev-parse HEAD | grep -qx {CLICK_BASE_COMMIT} \\\n"
+        "    && PIP_DISABLE_PIP_VERSION_CHECK=1 pip install --no-cache-dir \\\n"
+        "        --no-deps --no-build-isolation -e /opt/click-clean \\\n"
+        "    && chown -R root:root /opt/click-clean && chmod -R a+rX,go-w /opt/click-clean\n"
+    )
+    _write_lf_utf8(build_dir / "Dockerfile", dockerfile)
+    try:
+        build_proc = subprocess.run(
+            ["docker", "build", "-t", verifier_image, str(build_dir)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+    finally:
+        shutil.rmtree(build_dir, ignore_errors=True)
+    if build_proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to build generic draft verifier image {verifier_image}:\n"
+            f"{build_proc.stdout}\n{build_proc.stderr}"
+        )
+
+
+def _run_draft_docker(
+    cmd: list[str],
+    *,
+    verifier_image: str,
+    build_dir: Path,
+    timeout_sec: float,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_sec,
+    )
+    if (
+        proc.returncode != 0
+        and verifier_image == DEFAULT_CLICK_VERIFIER_IMAGE
+        and _is_missing_docker_image_error(proc.stderr or "")
+    ):
+        _build_default_click_verifier_image(
+            build_dir,
+            verifier_image=verifier_image,
+            timeout_sec=max(timeout_sec, 300.0),
+        )
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+    return proc
+
+
 def load_base_click_sources(
     root_path: Path,
     click_source_dir: Path | None = None,
     *,
-    verifier_image: str = "codeforge-duration-verifier:test",
+    verifier_image: str = DEFAULT_CLICK_VERIFIER_IMAGE,
     timeout_sec: float = 60.0,
 ) -> dict[str, str]:
     """Load existing `src/click/*.py` files as plain text without executing any Click code."""
+    verifier_image = _validate_docker_image_ref(verifier_image)
     sources: dict[str, str] = {}
     candidate_dir = click_source_dir or (root_path / "data" / "click_base")
     pkg_dir = candidate_dir / "src" / "click"
@@ -133,13 +242,11 @@ def load_base_click_sources(
         "        files[p.relative_to(repo).as_posix()] = p.read_text(encoding='utf-8')\n"
         "print(json.dumps(files))\n"
     )
-    proc = subprocess.run(
+    proc = _run_draft_docker(
         ["docker", "run", "--rm", "--network=none", verifier_image, "python", "-c", probe_py],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_sec,
+        verifier_image=verifier_image,
+        build_dir=root_path / "data" / "draft_tmp",
+        timeout_sec=timeout_sec,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -748,13 +855,14 @@ def verify_draft_in_docker(
     mutant_patches: list[tuple[str, str, str]],
     rule_to_tests: dict[str, list[str]],
     expected_feature_count: int,
-    verifier_image: str = "codeforge-duration-verifier:test",
+    verifier_image: str = DEFAULT_CLICK_VERIFIER_IMAGE,
     timeout_sec: float = DEFAULT_DOCKER_TIMEOUT_SEC,
 ) -> DockerDraftCheckResult:
     """Validate draft patches and feature tests inside `--network=none` Docker only."""
+    validated_rel = _validate_feature_test_rel_path(feature_test_rel)
+    verifier_image = _validate_docker_image_ref(verifier_image)
     tmp_work_dir.mkdir(parents=True, exist_ok=True)
-    test_file = _write_lf_utf8(tmp_work_dir / "feature_test.py", feature_test_code)
-    del test_file
+    _write_lf_utf8(tmp_work_dir / "feature_test.py", feature_test_code)
 
     import base64
 
@@ -763,21 +871,30 @@ def verify_draft_in_docker(
 
     feat_b64 = _b64(feature_test_code)
     ref_b64 = _b64(ref_patch_text)
-    q_feat_rel = shlex.quote(feature_test_rel)
-    dest_in_repo = f"/tmp/draft_repo/{feature_test_rel}"
-    q_dest = shlex.quote(dest_in_repo)
+    dest_in_repo = f"/tmp/draft_repo/{validated_rel}"
+    q_feat_rel = shlex.quote(validated_rel)
+
+    write_test_snippet = (
+        'mkdir -p "$(dirname "$CODEFORGE_FEATURE_DEST")"\n'
+        "python -c 'import base64, os, pathlib; "
+        'pathlib.Path(os.environ["CODEFORGE_FEATURE_DEST"]).write_bytes('
+        'base64.b64decode(os.environ["CODEFORGE_FEATURE_B64"]))\'\n'
+        "chown -R verifier:verifier /tmp/draft_repo /tmp/draft_work\n"
+        'chmod 644 "$CODEFORGE_FEATURE_DEST"\n'
+    )
+    docker_env_flags = [
+        "-e",
+        f"CODEFORGE_FEATURE_DEST={dest_in_repo}",
+        "-e",
+        f"CODEFORGE_FEATURE_B64={feat_b64}",
+    ]
 
     # 1. Nop check at base commit: ALL feature tests must fail/error as non-root user.
     nop_script = (
         "set -eu\n"
         "cp -a /opt/click-clean /tmp/draft_repo\n"
         "mkdir -p /tmp/draft_work\n"
-        f"DEST={q_dest}\n"
-        'mkdir -p "$(dirname "$DEST")"\n'
-        f'python -c \'import base64,pathlib; pathlib.Path("\'"$DEST"\'").write_bytes('
-        f'base64.b64decode("{feat_b64}"))\'\n'
-        "chown -R verifier:verifier /tmp/draft_repo /tmp/draft_work\n"
-        'chmod 644 "$DEST"\n'
+        f"{write_test_snippet}"
         "set +e\n"
         "su -s /bin/sh verifier -c '"
         "cd /tmp/draft_repo && "
@@ -794,13 +911,21 @@ def verify_draft_in_docker(
         "if [ -f /tmp/draft_work/nop.log ]; then cat /tmp/draft_work/nop.log; fi\n"
     )
     try:
-        nop_proc = subprocess.run(
-            ["docker", "run", "--rm", "--network=none", verifier_image, "sh", "-c", nop_script],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
+        nop_proc = _run_draft_docker(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                *docker_env_flags,
+                verifier_image,
+                "sh",
+                "-c",
+                nop_script,
+            ],
+            verifier_image=verifier_image,
+            build_dir=tmp_work_dir,
+            timeout_sec=timeout_sec,
         )
     except subprocess.TimeoutExpired:
         return DockerDraftCheckResult(
@@ -857,15 +982,10 @@ def verify_draft_in_docker(
             "set -eu\n"
             "cp -a /opt/click-clean /tmp/draft_repo\n"
             "mkdir -p /tmp/draft_work\n"
-            "python -c 'import base64,sys; "
-            f'sys.stdout.buffer.write(base64.b64decode("{patch_b64}"))\' '
+            "python -c 'import base64, os, sys; "
+            'sys.stdout.buffer.write(base64.b64decode(os.environ["CODEFORGE_PATCH_B64"]))\' '
             "| git -C /tmp/draft_repo apply --binary --whitespace=nowarn -\n"
-            f"DEST={q_dest}\n"
-            'mkdir -p "$(dirname "$DEST")"\n'
-            f'python -c \'import base64,pathlib; pathlib.Path("\'"$DEST"\'").write_bytes('
-            f'base64.b64decode("{feat_b64}"))\'\n'
-            "chown -R verifier:verifier /tmp/draft_repo /tmp/draft_work\n"
-            'chmod 644 "$DEST"\n'
+            f"{write_test_snippet}"
             "set +e\n"
             "su -s /bin/sh verifier -c '"
             "cd /tmp/draft_repo && "
@@ -883,13 +1003,23 @@ def verify_draft_in_docker(
             "if [ -f /tmp/draft_work/p.log ]; then cat /tmp/draft_work/p.log; fi\n"
         )
         try:
-            proc = subprocess.run(
-                ["docker", "run", "--rm", "--network=none", verifier_image, "sh", "-c", script],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
+            proc = _run_draft_docker(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--network=none",
+                    *docker_env_flags,
+                    "-e",
+                    f"CODEFORGE_PATCH_B64={patch_b64}",
+                    verifier_image,
+                    "sh",
+                    "-c",
+                    script,
+                ],
+                verifier_image=verifier_image,
+                build_dir=tmp_work_dir,
+                timeout_sec=timeout_sec,
             )
         except subprocess.TimeoutExpired:
             return False, [f"{label} Docker check timed out after {timeout_sec}s"], ""
@@ -941,15 +1071,10 @@ def verify_draft_in_docker(
             "set -eu\n"
             "cp -a /opt/click-clean /tmp/draft_repo\n"
             "mkdir -p /tmp/draft_work\n"
-            "python -c 'import base64,sys; "
-            f'sys.stdout.buffer.write(base64.b64decode("{m_b64}"))\' '
+            "python -c 'import base64, os, sys; "
+            'sys.stdout.buffer.write(base64.b64decode(os.environ["CODEFORGE_PATCH_B64"]))\' '
             "| git -C /tmp/draft_repo apply --binary --whitespace=nowarn -\n"
-            f"DEST={q_dest}\n"
-            'mkdir -p "$(dirname "$DEST")"\n'
-            f'python -c \'import base64,pathlib; pathlib.Path("\'"$DEST"\'").write_bytes('
-            f'base64.b64decode("{feat_b64}"))\'\n'
-            "chown -R verifier:verifier /tmp/draft_repo /tmp/draft_work\n"
-            'chmod 644 "$DEST"\n'
+            f"{write_test_snippet}"
             "su -s /bin/sh verifier -c '"
             "cd /tmp/draft_repo && "
             "PYTHONPATH=/tmp/draft_repo/src PYTHONDONTWRITEBYTECODE=1 "
@@ -968,13 +1093,23 @@ def verify_draft_in_docker(
             "if [ -f /tmp/draft_work/m.log ]; then cat /tmp/draft_work/m.log; fi\n"
         )
         try:
-            m_proc = subprocess.run(
-                ["docker", "run", "--rm", "--network=none", verifier_image, "sh", "-c", m_script],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
+            m_proc = _run_draft_docker(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--network=none",
+                    *docker_env_flags,
+                    "-e",
+                    f"CODEFORGE_PATCH_B64={m_b64}",
+                    verifier_image,
+                    "sh",
+                    "-c",
+                    m_script,
+                ],
+                verifier_image=verifier_image,
+                build_dir=tmp_work_dir,
+                timeout_sec=timeout_sec,
             )
         except subprocess.TimeoutExpired:
             return DockerDraftCheckResult(

@@ -872,3 +872,119 @@ def test_render_draft_spec_toml_always_pins_apt_packages_less() -> None:
     assert parsed["container"]["agent_apt_packages"] == ["tmux"]
     assert parsed["container"]["timeout_sec"] == 600.0
     assert parsed["container"]["agent_timeout_sec"] == 1800.0
+
+
+def test_verify_draft_in_docker_uses_env_vars_and_generic_default_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codeforge.factory.drafter import DEFAULT_CLICK_VERIFIER_IMAGE
+
+    assert "duration" not in DEFAULT_CLICK_VERIFIER_IMAGE
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        del kwargs
+        captured_cmds.append(cmd)
+        script = cmd[-1]
+        if "__NOP_RC__" in script:
+            junit = (
+                '<?xml version="1.0"?><testsuite>'
+                '<testcase classname="t" name="test_x"><failure/></testcase></testsuite>'
+            )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"__NOP_RC__=1\n__NOP_XML__\n{junit}\n__NOP_LOG__\nfail\n",
+                stderr="",
+            )
+        junit = (
+            '<?xml version="1.0"?><testsuite><testcase classname="t" name="test_x"/></testsuite>'
+        )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f"__RC__=0\n__XML__\n{junit}\n__LOG__\nok\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    res = verify_draft_in_docker(
+        tmp_work_dir=tmp_path / "draft_env",
+        feature_test_rel="tests/test_feat_h1.py",
+        feature_test_code="def test_x():\n    assert False\n",
+        ref_patch_text="diff",
+        alt_patch_text=None,
+        mutant_patches=[],
+        rule_to_tests={"R1": ["test_x"]},
+        expected_feature_count=1,
+    )
+    assert res.passed
+    assert len(captured_cmds) == 2
+    for cmd in captured_cmds:
+        assert DEFAULT_CLICK_VERIFIER_IMAGE in cmd
+        assert "CODEFORGE_FEATURE_DEST=/tmp/draft_repo/tests/test_feat_h1.py" in cmd
+        assert any(arg.startswith("CODEFORGE_FEATURE_B64=") for arg in cmd)
+        script = cmd[-1]
+        assert 'os.environ["CODEFORGE_FEATURE_DEST"]' in script
+        assert 'os.environ["CODEFORGE_FEATURE_B64"]' in script
+        assert "tests/test_feat_h1.py" not in script.split("python -c", 1)[1].split("\n", 1)[0]
+        assert '"$DEST"' not in script
+
+
+@pytest.mark.parametrize(
+    "bad_rel",
+    [
+        "tests/x' + '.py",
+        'tests/x" + __import__("os").system("id") + ".py',
+        "../evil.py",
+        "tests\\evil.py",
+        "tests/$(id).py",
+        "tests/a;id.py",
+        "tests/a\nb.py",
+        "tests/evil space.py",
+        "tests/not_python.txt",
+    ],
+)
+def test_verify_draft_in_docker_rejects_injection_feature_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_rel: str
+) -> None:
+    called = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: called.append(a))
+
+    with pytest.raises(ValueError):
+        verify_draft_in_docker(
+            tmp_work_dir=tmp_path / "bad_rel",
+            feature_test_rel=bad_rel,
+            feature_test_code="def test_x():\n    assert False\n",
+            ref_patch_text="diff",
+            alt_patch_text=None,
+            mutant_patches=[],
+            rule_to_tests={"R1": ["test_x"]},
+            expected_feature_count=1,
+        )
+    assert called == []
+
+
+@pytest.mark.parametrize("bad_image", ["bad;id", "-e", "--privileged", "repo/img\nRUN id"])
+def test_verify_draft_in_docker_and_loader_reject_bad_image_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_image: str
+) -> None:
+    from codeforge.factory.drafter import load_base_click_sources
+
+    called = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: called.append(a))
+
+    with pytest.raises(ValueError, match="image"):
+        verify_draft_in_docker(
+            tmp_work_dir=tmp_path / "bad_img",
+            feature_test_rel="tests/test_ok.py",
+            feature_test_code="def test_x():\n    assert False\n",
+            ref_patch_text="diff",
+            alt_patch_text=None,
+            mutant_patches=[],
+            rule_to_tests={"R1": ["test_x"]},
+            expected_feature_count=1,
+            verifier_image=bad_image,
+        )
+    with pytest.raises(ValueError, match="image"):
+        load_base_click_sources(tmp_path, verifier_image=bad_image)
+    assert called == []

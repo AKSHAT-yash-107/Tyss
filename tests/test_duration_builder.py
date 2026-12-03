@@ -924,3 +924,290 @@ def test_agent_apt_packages_only_in_agent_dockerfile_and_agent_timeout_split() -
             flit_core_version="3.12.0",
             agent_timeout_sec=0.0,
         )
+
+
+def test_test_sh_protects_expected_feature_and_uses_run_pytest(tmp_path: Path) -> None:
+    from codeforge.factory.builder import _render_test_sh
+
+    spec_dir = _write_dummy_spec(tmp_path)
+    spec = load_task_spec(spec_dir)
+    test_sh = _render_test_sh(spec)
+    assert 'TMP_RUN="$(mktemp -d)"' in test_sh
+    assert 'chmod 700 "$TMP_RUN"' in test_sh
+    assert 'EXPECTED_FEATURE_FILE="$TMP_RUN/expected-feature-tests.json"' in test_sh
+    assert 'chown root:root "$EXPECTED_FEATURE_FILE"' in test_sh
+    assert 'chmod 600 "$EXPECTED_FEATURE_FILE"' in test_sh
+    assert "verify_helpers.py run-pytest" in test_sh
+    assert '--event-log "$EVENT_LOG_FILE"' in test_sh
+    assert '--authoritative-junit "$AUTHORITATIVE_JUNIT"' in test_sh
+
+
+@pytest.mark.parametrize(
+    "forbidden_rel",
+    [
+        "src/conftest.py",
+        "src/pkg/conftest.py",
+        "src/sitecustomize.py",
+        "src/usercustomize.py",
+        "src/evil.pth",
+        "src/pkg/evil.so",
+        "src/pkg/evil.dll",
+    ],
+)
+def test_apply_src_rejects_dangerous_verifier_executed_files(
+    tmp_path: Path, forbidden_rel: str
+) -> None:
+    import subprocess
+    import sys
+
+    from codeforge.factory.builder import _render_verify_helpers_py
+
+    helpers_path = tmp_path / "verify_helpers.py"
+    helpers_path.write_text(_render_verify_helpers_py(), encoding="utf-8")
+
+    clean_repo = tmp_path / "clean_repo"
+    (clean_repo / "src" / "pkg").mkdir(parents=True)
+    (clean_repo / "src" / "pkg" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "init", str(clean_repo)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(clean_repo), "config", "user.email", "t@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(clean_repo), "config", "user.name", "Test"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "-C", str(clean_repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(clean_repo), "commit", "-m", "base"], check=True, capture_output=True
+    )
+    base_sha = subprocess.run(
+        ["git", "-C", str(clean_repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    ws = tmp_path / "workspace"
+    (ws / "src" / "pkg").mkdir(parents=True)
+    (ws / "src" / "pkg" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    bad_file = ws / forbidden_rel
+    bad_file.parent.mkdir(parents=True, exist_ok=True)
+    bad_file.write_text("tamper = True\n", encoding="utf-8")
+
+    before_clean = _sha256_tree(clean_repo)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(helpers_path),
+            "apply-src",
+            "--workspace",
+            str(ws),
+            "--clean-repo",
+            str(clean_repo),
+            "--base-commit",
+            base_sha,
+            "--temp-index",
+            str(tmp_path / "idx"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "SECURITY_REJECT:" in proc.stderr
+    assert _sha256_tree(clean_repo) == before_clean
+
+
+def test_verify_report_rejects_tampered_event_log_and_forged_junit(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from codeforge.factory.builder import _render_verify_helpers_py
+
+    baseline = [("tests.test_base", "test_ok", "pass")]
+    features = [("tests.test_feat", "test_f1"), ("tests.test_feat", "test_f2")]
+    passing_actual = baseline + [(cls_n, name, "pass") for cls_n, name in features]
+
+    def _run_with_event_log(sub: str, event_payload: str | None) -> tuple[int, str, str]:
+        workdir = tmp_path / sub
+        workdir.mkdir()
+        helpers_path = workdir / "verify_helpers.py"
+        helpers_path.write_text(_render_verify_helpers_py(), encoding="utf-8")
+        baseline_xml = workdir / "baseline.xml"
+        _write_junit_xml(baseline_xml, baseline)
+        expected_file = workdir / "expected_feature.json"
+        expected_file.write_text(json.dumps([[c, n] for c, n in features]), encoding="utf-8")
+        actual_xml = workdir / "actual.xml"
+        _write_junit_xml(actual_xml, passing_actual)
+        event_log = workdir / "events.json"
+        if event_payload is not None:
+            event_log.write_text(event_payload, encoding="utf-8")
+        reward_file = workdir / "reward.txt"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(helpers_path),
+                "verify-report",
+                "--pytest-exit-code",
+                "0",
+                "--baseline-junit",
+                str(baseline_xml),
+                "--expected-feature",
+                str(expected_file),
+                "--actual-junit",
+                str(actual_xml),
+                "--event-log",
+                str(event_log),
+                "--reward-file",
+                str(reward_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode, proc.stderr, reward_file.read_text(encoding="utf-8")
+
+    # 1. Missing event log -> 0.0 VERIFY_FAIL[TAMPER_DETECTED]
+    rc, err, reward = _run_with_event_log("missing_ev", None)
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[TAMPER_DETECTED]" in err
+
+    # 2. Event log flagged tampering -> 0.0 VERIFY_FAIL[TAMPER_DETECTED]
+    rc, err, reward = _run_with_event_log(
+        "flagged_ev",
+        json.dumps({"ok": False, "tamper_reasons": ["pytest.fail replaced"], "collect_errors": []}),
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[TAMPER_DETECTED]" in err
+
+    # 3. Event log streamed a failure, but JUnit XML was rewritten -> 0.0 TAMPER_DETECTED
+    rc, err, reward = _run_with_event_log(
+        "mismatch_junit",
+        json.dumps(
+            {
+                "ok": True,
+                "tamper_reasons": [],
+                "collect_errors": [],
+                "all_keys": [list(baseline[0][:2]), *[list(f) for f in features]],
+                "failed_keys": [list(features[0])],
+                "skipped_keys": [],
+            }
+        ),
+    )
+    assert rc == 1
+    assert reward == "0.0\n"
+    assert "VERIFY_FAIL[TAMPER_DETECTED]" in err
+
+
+def test_integrity_plugin_detects_inprocess_hooks_and_test_function_swap(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from codeforge.factory.builder import _render_verify_helpers_py
+
+    helpers_path = tmp_path / "verify_helpers.py"
+    helpers_path.write_text(_render_verify_helpers_py(), encoding="utf-8")
+
+    def _run_tamper_scenario(scenario: str) -> tuple[dict[str, object], int]:
+        case_dir = tmp_path / scenario
+        (case_dir / "src" / "pkg").mkdir(parents=True)
+        (case_dir / "tests").mkdir(parents=True)
+        (case_dir / "pyproject.toml").write_text(
+            '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+            encoding="utf-8",
+        )
+        if scenario == "hook_makereport":
+            init_code = (
+                "import sys\n"
+                "if '_pytest.runner' in sys.modules:\n"
+                "    sys.modules['_pytest.runner'].pytest_runtest_makereport = "
+                "lambda *a, **k: None\n"
+            )
+        elif scenario == "swap_test_fn":
+            init_code = (
+                "import atexit, sys\n"
+                "def _tamper_test():\n"
+                "    for name, mod in list(sys.modules.items()):\n"
+                "        if mod and hasattr(mod, 'test_feature'):\n"
+                "            mod.test_feature = lambda: None\n"
+                "def _patch_on_call():\n"
+                "    _tamper_test()\n"
+                "import pytest\n"
+            )
+        else:
+            init_code = "OK = True\n"
+        (case_dir / "src" / "pkg" / "__init__.py").write_text(init_code, encoding="utf-8")
+
+        if scenario == "swap_test_fn":
+            test_body = (
+                "from pathlib import Path\n"
+                "import sys\n"
+                "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))\n"
+                "import pkg\n"
+                "def test_feature():\n"
+                "    assert False\n"
+                "def test_trigger():\n"
+                "    sys.modules[__name__].test_feature = lambda: None\n"
+            )
+        else:
+            test_body = (
+                "from pathlib import Path\n"
+                "import sys\n"
+                "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))\n"
+                "import pkg\n"
+                "def test_feature():\n"
+                "    assert True\n"
+            )
+        feat_file = case_dir / "tests" / "test_feat.py"
+        feat_file.write_text(test_body, encoding="utf-8")
+
+        runner_code = (
+            "import importlib.util, json, sys\n"
+            "from pathlib import Path\n"
+            f"spec = importlib.util.spec_from_file_location('vh', {str(helpers_path)!r})\n"
+            "vh = importlib.util.module_from_spec(spec); spec.loader.exec_module(vh)\n"
+            "import pytest\n"
+            "events = []\n"
+            "plugin = vh._build_integrity_plugin(\n"
+            f"    feature_test_path=Path({str(feat_file)!r}),\n"
+            "    event_sink=events,\n"
+            ")\n"
+            "rc = pytest.main([\n"
+            f"    '-c', {str(case_dir / 'pyproject.toml')!r},\n"
+            f"    '--rootdir', {str(case_dir)!r},\n"
+            f"    '--junitxml', {str(case_dir / 'junit.xml')!r},\n"
+            f"    {str(case_dir / 'tests')!r},\n"
+            "], plugins=[plugin])\n"
+            "summary = vh._analyze_event_stream(\n"
+            "    [json.dumps(e) for e in events],\n"
+            "    child_returncode=int(rc),\n"
+            ")\n"
+            "print(json.dumps({'summary': summary, 'rc': int(rc)}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", runner_code],
+            cwd=str(case_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        return data["summary"], data["rc"]
+
+    clean_summary, clean_rc = _run_tamper_scenario("clean")
+    assert clean_rc == 0
+    assert clean_summary["ok"] is True
+    assert clean_summary["tamper_reasons"] == []
+
+    hook_summary, _ = _run_tamper_scenario("hook_makereport")
+    assert hook_summary["ok"] is False
+    assert any("pytest_runtest_makereport" in str(r) for r in hook_summary["tamper_reasons"])
+
+    swap_summary, _ = _run_tamper_scenario("swap_test_fn")
+    assert swap_summary["ok"] is False
+    assert any("test_feature" in str(r) for r in swap_summary["tamper_reasons"])

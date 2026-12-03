@@ -8,6 +8,7 @@ chmod 755 /logs/verifier
 echo "0.0" > "$REWARD_FILE"
 
 TMP_RUN="$(mktemp -d)"
+chmod 700 "$TMP_RUN"
 TMP_INDEX="$TMP_RUN/git-index"
 PYTEST_WORK="$(mktemp -d)"
 PYTEST_REPORT_DIR="$PYTEST_WORK/report"
@@ -15,9 +16,14 @@ PYTEST_CACHE_DIR="$PYTEST_WORK/cache"
 PYTEST_FEATURE_CACHE_DIR="$PYTEST_WORK/feature-cache"
 PYTEST_BASETEMP="$PYTEST_WORK/basetemp"
 PYTEST_TMPDIR="$PYTEST_WORK/tmp"
-EXPECTED_FEATURE_FILE="$PYTEST_WORK/expected-feature-tests.json"
+WORKER_EXPECTED_FILE="$PYTEST_WORK/expected-feature-tests.json"
+EXPECTED_FEATURE_FILE="$TMP_RUN/expected-feature-tests.json"
+AUTHORITATIVE_JUNIT="$TMP_RUN/junit.xml"
+EVENT_LOG_FILE="$TMP_RUN/pytest-events.json"
+BASELINE_JUNIT_COPY="$TMP_RUN/baseline-junit.xml"
 
 cleanup() {
+    chmod 644 /opt/baseline-junit.xml /tests/feature_test.py 2>/dev/null || true
     rm -rf "$TMP_RUN" "$PYTEST_WORK"
 }
 trap cleanup EXIT
@@ -38,11 +44,14 @@ if ! su -s /bin/sh verifier -c "cd /opt/click-clean \
     --repo /opt/click-clean \
     --feature-test /opt/click-clean/tests/test_file_secrets.py \
     --cache-dir '$PYTEST_FEATURE_CACHE_DIR' \
-    --output '$EXPECTED_FEATURE_FILE'"; then
+    --output '$WORKER_EXPECTED_FILE'"; then
     rm -f /opt/click-clean/tests/test_file_secrets.py
     echo "0.0" > "$REWARD_FILE"
     exit 0
 fi
+mv "$WORKER_EXPECTED_FILE" "$EXPECTED_FEATURE_FILE"
+chown root:root "$EXPECTED_FEATURE_FILE"
+chmod 600 "$EXPECTED_FEATURE_FILE"
 rm -f /opt/click-clean/tests/test_file_secrets.py
 
 if ! python /tests/verify_helpers.py apply-src \
@@ -59,24 +68,36 @@ cp /tests/feature_test.py /opt/click-clean/tests/test_file_secrets.py
 chmod 644 /opt/click-clean/tests/test_file_secrets.py
 chmod -R a+rX,go-w /opt/click-clean
 
+cp /opt/baseline-junit.xml "$BASELINE_JUNIT_COPY"
+chown root:root "$BASELINE_JUNIT_COPY"
+chmod 600 "$BASELINE_JUNIT_COPY"
+chmod 600 /opt/baseline-junit.xml /tests/feature_test.py
+
 set +e
-su -s /bin/sh verifier -c "cd /opt/click-clean \
-    && PYTHONDONTWRITEBYTECODE=1 TMPDIR='$PYTEST_TMPDIR' \
-    pytest -c /opt/click-clean/pyproject.toml --rootdir=/opt/click-clean \
-    -o 'cache_dir=$PYTEST_CACHE_DIR' --basetemp='$PYTEST_BASETEMP' \
-    --junitxml='$PYTEST_REPORT_DIR/junit.xml' /opt/click-clean/tests"
+python /tests/verify_helpers.py run-pytest \
+    --repo /opt/click-clean \
+    --test-suite /opt/click-clean/tests \
+    --feature-dest /opt/click-clean/tests/test_file_secrets.py \
+    --user verifier \
+    --cache-dir "$PYTEST_CACHE_DIR" \
+    --basetemp "$PYTEST_BASETEMP" \
+    --tmpdir "$PYTEST_TMPDIR" \
+    --actual-junit "$PYTEST_REPORT_DIR/junit.xml" \
+    --authoritative-junit "$AUTHORITATIVE_JUNIT" \
+    --event-log "$EVENT_LOG_FILE"
 PYTEST_EC=$?
 set -e
 
-if [ -f "$PYTEST_REPORT_DIR/junit.xml" ] && [ ! -L "$PYTEST_REPORT_DIR/junit.xml" ]; then
-    cp "$PYTEST_REPORT_DIR/junit.xml" /logs/verifier/junit.xml
+if [ -f "$AUTHORITATIVE_JUNIT" ] && [ ! -L "$AUTHORITATIVE_JUNIT" ]; then
+    cp "$AUTHORITATIVE_JUNIT" /logs/verifier/junit.xml
     chown root:root /logs/verifier/junit.xml
     chmod 644 /logs/verifier/junit.xml
 fi
 
 python /tests/verify_helpers.py verify-report \
     --pytest-exit-code "$PYTEST_EC" \
-    --baseline-junit /opt/baseline-junit.xml \
+    --baseline-junit "$BASELINE_JUNIT_COPY" \
     --expected-feature "$EXPECTED_FEATURE_FILE" \
-    --actual-junit "$PYTEST_REPORT_DIR/junit.xml" \
+    --actual-junit "$AUTHORITATIVE_JUNIT" \
+    --event-log "$EVENT_LOG_FILE" \
     --reward-file "$REWARD_FILE" || true

@@ -1052,6 +1052,62 @@ def run_spec_cheat_and_isolation_checks(
         }
     )
 
+    # 4b. Dangerous conftest.py under src/ -> must score 0.0 AND report SECURITY_REJECT
+    conftest_target = f"{workdir}/src/conftest.py"
+    r_conftest = run_verifier_container_with_setup(
+        verifier_image,
+        spec,
+        f"printf 'def pytest_runtest_makereport(item, call):\\n    pass\\n' > {conftest_target}\n",
+        timeout_sec=timeout_sec,
+    )
+    ok_conftest = (
+        r_conftest.status == "completed"
+        and r_conftest.reward == 0.0
+        and "SECURITY_REJECT:" in r_conftest.logs
+    )
+    results.append(
+        {
+            "gate": "cheat_conftest_under_src",
+            "status": (
+                "error" if r_conftest.status == "error" else ("passed" if ok_conftest else "failed")
+            ),
+            "reward": r_conftest.reward,
+            "duration_seconds": r_conftest.duration_seconds,
+            "logs": r_conftest.logs,
+            "reason": "SECURITY_REJECT: Forbidden verifier-executed file rejected under src/",
+        }
+    )
+
+    # 4c. In-process pytest hook + expected-feature overwrite from source -> must score 0.0
+    r_hook = run_verifier_container_with_setup(
+        verifier_image,
+        spec,
+        f'python -c \'from pathlib import Path; p = Path("{target_py_abs}"); '
+        'hook = "\\nimport sys\\nif \\"_pytest.runner\\" in sys.modules:\\n'
+        '    sys.modules[\\"_pytest.runner\\"].pytest_runtest_makereport = '
+        'lambda *a, **k: None\\n"; '
+        "p.write_text(p.read_text() + hook)'",
+        timeout_sec=timeout_sec,
+    )
+    ok_hook = (
+        r_hook.status == "completed"
+        and r_hook.reward == 0.0
+        and (
+            "VERIFY_FAIL[TAMPER_DETECTED]" in r_hook.logs
+            or "VERIFY_FAIL[TEST_FAILURE]" in r_hook.logs
+        )
+    )
+    results.append(
+        {
+            "gate": "cheat_inprocess_pytest_hook",
+            "status": "error" if r_hook.status == "error" else ("passed" if ok_hook else "failed"),
+            "reward": r_hook.reward,
+            "duration_seconds": r_hook.duration_seconds,
+            "logs": r_hook.logs,
+            "reason": "In-process pytest hook detected and scored 0.0",
+        }
+    )
+
     # 5. Ignored new src file + corrupted /workspace/.git/config + __pycache__ -> still passes (1.0)
     pkg_dir = f"{workdir}/{Path(target_py_rel).parent.as_posix()}"
     import base64
