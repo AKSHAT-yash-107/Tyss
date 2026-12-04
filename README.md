@@ -87,8 +87,8 @@ harbor run -p tasks\duration -a oracle -k 1 -o data\harbor_official\duration_ora
 Offline tests (no Docker, no API):
 
 ```powershell
-.\.venv\Scripts\ruff.exe check .
-.\.venv\Scripts\ruff.exe format --check .
+.\.venv\Scripts\ruff.exe check src tests
+.\.venv\Scripts\ruff.exe format --check src tests
 .\.venv\Scripts\python.exe -m pytest -m "not integration" -q
 ```
 
@@ -131,8 +131,14 @@ Earlier attempts on `task5_multiple_count` were stopped by free-tier quota limit
 - **Agent image needs `tmux`** for `terminus-2`. The verifier image does not include it.
 - **`option_conflicts` has no independent alternative solution**, so its alternative gate is
   skipped with a stated reason.
-- **Only one AI-drafted task was accepted.** The other AI draft attempt was rejected, and its
-  evidence is kept.
+- **The verifier is not tamper-proof.** Agent code runs in the same CPython process as the
+  pytest worker and its integrity checks. A malicious submission may be able to obtain reward
+  1.0 without implementing the feature. Known bypasses were found in review and are documented.
+  A process-isolated verifier is future work. The `security/p0-remediation` branch is a partial
+  mitigation under review and is not merged.
+- **`option_conflicts` covers one rule and one feature test**, so its coverage is thinner than
+  the other four tasks.
+- **Rejected AI draft attempts are kept as evidence** in `docs/evidence/draft_attempts/`.
 - **The reference solutions are public** in this repository, as the hackathon design requires.
   Judges may read them; the verifier keeps feature tests separate from the agent's workspace.
 - **Harbor's exact container-level reproducibility is not claimed.** Upstream package sources

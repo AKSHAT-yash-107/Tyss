@@ -1,6 +1,6 @@
 # Draft `option_conflicts`
 
-- **Status:** `draft` (human review required before acceptance)
+- **Status:** `accepted` (matches spec.toml)
 - **Area:** `option conflicts and mutually exclusive options`
 - **Alternative:** None
 
