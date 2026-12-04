@@ -1,5 +1,11 @@
 # CodeForge Developer Toolchain Integration
 
+> **Status: tooling history, not part of the benchmark.** This file records the Antigravity
+> editor setup used during development. The benchmark product is the Python task factory in
+> `src/codeforge/`, the five task bundles in `tasks/`, and their evidence in `docs/evidence/`.
+> The React, Vite, Tailwind and shadcn/ui frontend described below is **not** present in this
+> repository. Frontend and dashboard work is future scope.
+
 This document records the Antigravity-scoped engineering environment integrated into **CodeForge** (`React + Vite + TypeScript`, `Tailwind CSS v4`, `shadcn/ui`, `FastAPI`, and `Google Gemini` via `google-genai`).
 
 All workspace installations target **Google Antigravity** only, preserve existing project rules (`AGENTS.md` was not created or overwritten), leave backend application code untouched, and keep all credentials outside the repository.
@@ -128,8 +134,9 @@ Both `design-taste-frontend` and `impeccable` are installed as **on-demand Antig
 
 ## 6. Remaining Manual Steps (Requires User Action / Authorization)
 
-1. **Connect GitHub Remote & Authorize CodeRabbit:**
-   - This repository currently has no configured `git remote` (`git remote -v` is empty). Push the repository to GitHub, then install and authorize the official [CodeRabbit GitHub App](https://github.com/apps/coderabbitai) on the target repository.
+1. **GitHub Remote & CodeRabbit (optional):**
+   - The repository is hosted at `https://github.com/AKSHAT-yash-107/Tyss` and `origin` is configured. Nothing is needed to push or fetch.
+   - To use CodeRabbit reviews, install and authorize the official [CodeRabbit GitHub App](https://github.com/apps/coderabbitai) on that repository. This step is optional.
 2. **Authenticate Mobbin MCP:**
    - In Antigravity (**Customizations / MCP Servers > Manage MCP Servers**), select `mobbin` and click **Authenticate** to complete the browser OAuth flow with your Mobbin account.
    - *(Optional alternative)*: Antigravity Marketplace also offers the official partner plugin `antigravity-plugins-partners/plugin/mobbin` if you prefer its bundled redesign workflow skill.
